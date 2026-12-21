@@ -11,8 +11,9 @@ const { cacheExcluded } = require('../dist/services/macClean');
 const { collectCleanupSuggestions } = require('../dist/services/cleanupRules');
 
 // Paths: trailing whitespace / CR are part of real file names — never trimmed.
-assert.strictEqual(sanitizePath('/tmp/x/Icon\r'), '/tmp/x/Icon\r');
-assert.strictEqual(sanitizePath('/tmp/x/report '), '/tmp/x/report ');
+const sampleBase = path.resolve(os.tmpdir(), 'x');
+assert.strictEqual(sanitizePath(path.join(sampleBase, 'Icon\r')), path.join(sampleBase, 'Icon\r'));
+assert.strictEqual(sanitizePath(path.join(sampleBase, 'report ')), path.join(sampleBase, 'report '));
 assert.strictEqual(sanitizePath('~/a/../b'), path.join(os.homedir(), 'b'));
 assert.throws(() => sanitizePath('   '));
 
@@ -91,15 +92,23 @@ console.log('selfcheck: treemap ok');
 
 // Path containment & ancestor-of-blocked-system-path guard (DELETE-only).
 const { isInside, isBlocked, isBlockedOrAncestor } = require('../dist/utils/pathSanitizer');
-assert.ok(isInside('/tmp/scan', '/tmp/scan/..cache'), 'dotdot-prefixed filename is inside root');
-assert.ok(isInside('/tmp/scan', '/tmp/scan/..cache/file.txt'));
-assert.ok(!isInside('/tmp/scan', '/tmp/scan-other/file.txt'));
-assert.ok(!isInside('/tmp/scan', '/tmp/scan/../outside'));
-assert.ok(isBlocked('/etc'));
-assert.ok(isBlockedOrAncestor('/'));
-assert.ok(isBlockedOrAncestor(path.join(home, 'Library')));
-assert.ok(!isBlocked(path.join(home, 'Library')), '~/Library stays scannable');
-assert.ok(!isBlockedOrAncestor(path.join(home, 'Library', 'Caches', 'com.example.app')));
+const scanRoot = path.resolve(os.tmpdir(), 'scan');
+assert.ok(isInside(scanRoot, path.join(scanRoot, '..cache')), 'dotdot-prefixed filename is inside root');
+assert.ok(isInside(scanRoot, path.join(scanRoot, '..cache', 'file.txt')));
+assert.ok(!isInside(scanRoot, path.join(scanRoot + '-other', 'file.txt')));
+assert.ok(!isInside(scanRoot, path.resolve(scanRoot, '..', 'outside')));
+if (process.platform === 'win32') {
+  assert.ok(isBlocked('C:\\Windows\\System32'));
+  assert.ok(isBlockedOrAncestor('C:\\Windows'));
+  assert.ok(!isBlocked('C:\\Windows'));
+  assert.ok(!isBlockedOrAncestor(path.join(home, 'Documents', 'example')));
+} else {
+  assert.ok(isBlocked('/etc'));
+  assert.ok(isBlockedOrAncestor('/'));
+  assert.ok(isBlockedOrAncestor(path.join(home, 'Library')));
+  assert.ok(!isBlocked(path.join(home, 'Library')), '~/Library stays scannable');
+  assert.ok(!isBlockedOrAncestor(path.join(home, 'Library', 'Caches', 'com.example.app')));
+}
 console.log('selfcheck: path sanitizer ok');
 
 // Linear-time glob matcher: multi-globstar zero-dir + ReDoS immunity.

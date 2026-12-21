@@ -2460,6 +2460,7 @@ const state = {
 /* Durable UI preferences — persisted to settings.json on the backend because
    Electron starts on a random localhost port (port 0) each launch, which gives
    Chromium a fresh origin and an empty localStorage on every launch. */
+let uiSaveChain = Promise.resolve();
 function saveUiPrefs(patch) {
   if (!patch || typeof patch !== 'object') return;
   if (patch.onboarded !== undefined) { state.ui.onboarded = !!patch.onboarded; state.ui.dirty.add('onboarded'); }
@@ -2469,12 +2470,21 @@ function saveUiPrefs(patch) {
     state.ui.perms = Object.assign({}, state.ui.perms, patch.perms);
     for (const k of Object.keys(patch.perms)) state.ui.dirtyPerms.add(k);
   }
-  api('/api/settings/ui', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(patch),
-  }).catch(() => { /* best effort */ });
+  const body = JSON.stringify(patch);
+  uiSaveChain = uiSaveChain.then(() =>
+    api('/api/settings/ui', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    }).catch(() => { /* best effort */ })
+  );
 }
+// Capture any pre-existing legacy localStorage language BEFORE synchronous boot
+// applyLang() writes the navigator fallback back into localStorage.
+const preInitLegacyLang = (() => {
+  try { return localStorage.getItem('tm-lang'); } catch { return null; }
+})();
+
 const uiPrefsReady = api('/api/settings').then((s) => {
   const ui = (s && s.ui && typeof s.ui === 'object') ? s.ui : {};
   if (!state.ui.dirty.has('onboarded')) state.ui.onboarded = typeof ui.onboarded === 'boolean' ? ui.onboarded : null;
@@ -2490,6 +2500,9 @@ const uiPrefsReady = api('/api/settings').then((s) => {
   try {
     if (state.ui.onboarded === null && localStorage.getItem('mc-onboarded') === '1') migrate.onboarded = true;
     if (state.ui.fanhelperDismissed === null && localStorage.getItem('fanhelper-dismissed') === '1') migrate.fanhelperDismissed = true;
+    if (state.ui.lang === null && preInitLegacyLang && Object.prototype.hasOwnProperty.call(STRINGS, preInitLegacyLang)) {
+      migrate.lang = preInitLegacyLang;
+    }
     for (const id of ['fda', 'finder', 'system-events', 'fanhelper']) {
       if (state.ui.perms[id] === undefined && localStorage.getItem('mc-perm-' + id) === '1') {
         migrate.perms = migrate.perms || {};
@@ -2504,7 +2517,7 @@ const uiPrefsReady = api('/api/settings').then((s) => {
 
 // Theme + language read `state`, so initialize them now that it exists.
 applyTheme();
-applyLang(localStorage.getItem('tm-lang') || (navigator.language || 'en').slice(0, 2));
+applyLang(preInitLegacyLang || (navigator.language || 'en').slice(0, 2));
 
 function indexTree(root) {
   state.pathIndex.clear();
@@ -4557,11 +4570,11 @@ function resetFc() {
   refreshFcButton();
 }
 
-async function loadFastClean() {
+async function loadFastClean(force = false) {
   const fc = state.fastclean;
   // Re-entering the view with a recent plan re-renders it (ticks intact) instead
   // of wiping the review with a fresh scan. 5-minute freshness window.
-  if (fc.phase === 'review' && fc.hasPlan && fc.planEntries.length &&
+  if (!force && fc.phase === 'review' && fc.hasPlan && fc.planEntries.length &&
       fc.planLoadedAt && (Date.now() - fc.planLoadedAt) < 5 * 60 * 1000) {
     renderFcList();
     refreshFcButton();
@@ -4982,6 +4995,11 @@ async function cleanSystemJunkUi() {
       toast(`System cleanup — ${parts.join(' · ')}`);
       if (typeof loadActivity === 'function') loadActivity();
       if (typeof loadSystem === 'function') loadSystem();
+      const permIdSet = new Set(permItems.map(it => it.id));
+      const trashedAny = results.some(r => (r.removedCount || 0) > 0 && !permIdSet.has(r.id));
+      if (trashedAny && typeof loadFastClean === 'function' && !state.fastclean?.cleaning) {
+        loadFastClean(true);
+      }
     } else if (!errors.length) {
       toast('Nothing needed cleaning.');
     }
@@ -6013,9 +6031,18 @@ setInterval(async () => {
 /* ───────────────────────────── Modal plumbing ───────────────────────────── */
 function closeModal(id) {
   if (id === 'updateModal' && typeof appUpdate !== 'undefined' && appUpdate.state?.status === 'installing') return;
-  $(id).classList.remove('open');
+  const el = $(id);
+  const wasOpen = !!(el && el.classList.contains('open'));
+  if (el) el.classList.remove('open');
   if (id === 'permModal') resolvePerm(false);
-  if (id === 'onboardModal' && typeof maybeShowPendingUpdate === 'function') maybeShowPendingUpdate();
+  if (id === 'onboardModal' && wasOpen) {
+    onboardChecked = true;
+    if (state.ui.onboarded !== true) {
+      try { localStorage.setItem('mc-onboarded', '1'); } catch { /* ignore */ }
+      saveUiPrefs({ onboarded: true });
+    }
+    if (typeof maybeShowPendingUpdate === 'function') maybeShowPendingUpdate();
+  }
 }
 document.querySelectorAll('[data-close]').forEach(b =>
   b.addEventListener('click', () => closeModal(b.dataset.close)));
@@ -6796,10 +6823,12 @@ function renderAppUpdateUi() {
   }
 
   if (sideBtn && sideLbl) {
-    const showPill = !!(s && s.version && ['available', 'downloading', 'ready'].includes(s.status));
+    const showPill = !!(s && s.version && ['available', 'downloading', 'ready', 'installing', 'error'].includes(s.status));
     sideBtn.hidden = !showPill;
     if (showPill) {
       if (s.status === 'ready') sideLbl.textContent = `Install v${s.version}`;
+      else if (s.status === 'installing') sideLbl.textContent = `Restarting…`;
+      else if (s.status === 'error') sideLbl.textContent = `Retry v${s.version}`;
       else if (s.status === 'downloading') {
         const pct = s.progress && typeof s.progress.percent === 'number' ? ` ${s.progress.percent}%` : '';
         sideLbl.textContent = `Updating…${pct}`;
@@ -7085,6 +7114,9 @@ if (window.treemapDesktop?.getAutoUpdates) {
   }
   if (window.treemapDesktop.onUpdateState) {
     window.treemapDesktop.onUpdateState((s) => applyAppUpdateState(s));
+  }
+  if (window.treemapDesktop.onOpenUpdateModal) {
+    window.treemapDesktop.onOpenUpdateModal(() => openUpdateModal());
   }
   if (window.treemapDesktop.getUpdateState) {
     window.treemapDesktop.getUpdateState().then((s) => {

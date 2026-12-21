@@ -96,11 +96,15 @@ async function runAsAdmin(command: string): Promise<{ cancelled: boolean; stdout
   }
 }
 
-/** Parse a `KEY=<exit-code>` marker emitted by the elevated admin shell. */
+/** Parse the LAST `KEY=<exit-code>` marker emitted by the elevated admin shell. */
 export function parseAdminExitMarker(stdout: string, key: string): number | null {
-  const re = new RegExp(`^${key}=(\\d+)\\s*$`, 'm');
-  const m = stdout.match(re);
-  return m ? Number(m[1]) : null;
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^${escaped}=(\\d+)\\s*$`, 'gm');
+  let last: number | null = null;
+  for (const m of stdout.matchAll(re)) {
+    last = Number(m[1]);
+  }
+  return last;
 }
 
 /**
@@ -120,10 +124,11 @@ export function parseRunningProcessNames(psStdout: string): Set<string> {
   return names;
 }
 
-/** Fail-closed running process snapshot (`null` means `ps` failed → treat as busy). */
+/** Fail-closed running process snapshot (`null` means `ps` failed or returned empty → treat as busy). */
 async function listRunningProcessNames(): Promise<Set<string> | null> {
   try {
     const { stdout } = await execFileP('/bin/ps', ['-axo', 'comm='], 6_000);
+    if (!stdout.trim()) return null;
     return parseRunningProcessNames(stdout);
   } catch {
     return null;
@@ -451,12 +456,16 @@ export async function cleanSystemJunk(ids: SystemJunkId[]): Promise<{
       }
       const res = await moveToTrash(targets);
       totalFreedBytes += res.totalFreedBytes;
+      const firstReason = res.failed[0]?.reason;
       results.push({
         id,
         ok: res.failed.length === 0,
         freedBytes: res.totalFreedBytes,
         removedCount: res.deleted.length,
-        error: res.failed.length > 0 ? `${res.failed.length} item(s) could not be moved to Trash` : undefined,
+        error:
+          res.failed.length > 0
+            ? `${res.failed.length} item(s) could not be moved to Trash${firstReason ? ` (${firstReason})` : ''}`
+            : undefined,
       });
     }
 
@@ -497,7 +506,7 @@ export async function cleanSystemJunk(ids: SystemJunkId[]): Promise<{
         } else {
           updatesBeforeBytes = (await measureTargets(updateTargets)).sizeBytes;
           adminCmds.push(
-            `rm_rc=0; /bin/rm -rf -- ${updateTargets.map(shellQuote).join(' ')} 2>&1 || rm_rc=$?; echo "__MACCLEANER_RM_RC=$rm_rc"`
+            `rm_rc=0; /bin/rm -rf -- ${updateTargets.map(shellQuote).join(' ')} 2>&1 || rm_rc=$?; printf '\\n__MACCLEANER_RM_RC=%d\\n' "$rm_rc"`
           );
           runUpdates = true;
         }
@@ -509,9 +518,9 @@ export async function cleanSystemJunk(ids: SystemJunkId[]): Promise<{
       if (tmBeforeCount === 0) {
         results.push({ id: 'tm-snapshots', ok: true, freedBytes: 0, removedCount: 0 });
       } else {
-        // Request macOS to thin up to ~1 TB at urgency 4 (highest safe level).
+        // Request macOS to thin up to ~10 TB at urgency 4 (highest safe level).
         adminCmds.push(
-          'tm_rc=0; /usr/bin/tmutil thinlocalsnapshots / 999999999999 4 2>&1 || tm_rc=$?; echo "__MACCLEANER_TM_RC=$tm_rc"'
+          `tm_rc=0; /usr/bin/tmutil thinlocalsnapshots / 10000000000000 4 2>&1 || tm_rc=$?; printf '\\n__MACCLEANER_TM_RC=%d\\n' "$tm_rc"`
         );
         runTm = true;
       }

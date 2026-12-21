@@ -148,6 +148,13 @@ struct SMCValue {
             return Double(v)
         case "si8 ", "si8":
             return bytes.isEmpty ? 0 : Double(Int8(bitPattern: bytes[0]))
+        case "hex_":
+            // Big-endian bitmask/integer (e.g. legacy Intel FS! manual-fan bitmask).
+            var v: UInt32 = 0
+            for b in bytes.prefix(4) { v = (v << 8) | UInt32(b) }
+            return Double(v)
+        case "flag":
+            return bytes.isEmpty ? 0 : (bytes[0] != 0 ? 1 : 0)
         default:
             // Best effort: little-endian float if 4 bytes, else first byte.
             if bytes.count >= 4 {
@@ -196,7 +203,9 @@ enum SMCError: Error, CustomStringConvertible {
 
 final class SMC {
     private var conn: io_connect_t = 0
-    private var keyInfoCache: [UInt32: SMCKeyInfoData] = [:]
+    // Optional value lets us negative-cache 0x84 ("key not found") so repeated
+    // probes for model-specific keys (F0md/Ftst/etc.) don't hit IOKit every tick.
+    private var keyInfoCache: [UInt32: SMCKeyInfoData?] = [:]
 
     init() throws {
         let service = IOServiceGetMatchingService(
@@ -226,15 +235,21 @@ final class SMC {
         return output
     }
 
-    /// Query a key's info (dataSize + dataType), cached.
+    /// Query a key's info (dataSize + dataType), cached (including 0x84 misses).
     func keyInfo(_ key: String) throws -> SMCKeyInfoData {
         let code = fourCharCode(key)
-        if let cached = keyInfoCache[code] { return cached }
+        if let cached = keyInfoCache[code] {
+            if let info = cached { return info }
+            throw SMCError.smcResult(key, 0x84)
+        }
         var input = SMCParamStruct()
         input.key = code
         input.data8 = SMCOp.getKeyInfo.rawValue
         let out = try callStruct(&input)
-        if out.result != 0 { throw SMCError.smcResult(key, out.result) }
+        if out.result != 0 {
+            if out.result == 0x84 { keyInfoCache[code] = Optional<SMCKeyInfoData>.none }
+            throw SMCError.smcResult(key, out.result)
+        }
         keyInfoCache[code] = out.keyInfo
         return out.keyInfo
     }
@@ -312,7 +327,8 @@ final class SMC {
             ]
             try writeBytes(key, bytes)
         case "fpe2":
-            let v = UInt16(max(0, min(65535, rpm)))
+            // fpe2 is unsigned 14.2 fixed point — max integer RPM is 16383.
+            let v = UInt16(max(0, min(16383, rpm)))
             // inverse of (b0<<6)|(b1>>2)
             let b0 = UInt8((v >> 6) & 0xff)
             let b1 = UInt8((v << 2) & 0xff)

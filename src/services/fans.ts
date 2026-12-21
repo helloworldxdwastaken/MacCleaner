@@ -269,6 +269,10 @@ class DaemonSession {
     return this.socket !== null && !this.socket.destroyed;
   }
 
+  get hasInFlight(): boolean {
+    return this.pending.length > 0;
+  }
+
   connect(): Promise<void> {
     if (this.connected) return Promise.resolve();
     if (this.connecting) return this.connecting;
@@ -546,8 +550,8 @@ async function applyDesired(): Promise<BoostResult> {
         fan: fan.id,
         rpm: typeof reply.appliedRpm === 'number' ? reply.appliedRpm : rpm,
         ok: reply.ok,
-        // Helpers installed before 2.4.7 refuse mode-3 fans or only probe F0Md (0x84).
-        error: /thermal management|SMC returned result 0x84/i.test(reply.error || '')
+        // Helpers installed before 2.4.7 refuse mode-3 fans or report "SMC returned result 0x...".
+        error: /thermal management|SMC returned result 0x[0-9a-f]+/i.test(reply.error || '')
           ? 'The installed fan helper is outdated — in Fans, uninstall the helper and install it again.'
           : reply.error,
       });
@@ -589,8 +593,12 @@ function enqueueApply(): Promise<BoostResult> {
 function startHeartbeat(): void {
   if (heartbeatTimer) return;
   heartbeatTimer = setInterval(() => {
+    // Do not pile heartbeats behind an in-flight boost/reassert (an M3/M4 Ftst
+    // unlock can take ~5s per fan, and an overlapping heartbeat timeout would
+    // tear down the socket and drop the active boost).
+    if (session.hasInFlight) return;
     void session
-      .send({ op: 'heartbeat' }, 4_000)
+      .send({ op: 'heartbeat' }, 12_000)
       .then((reply) => {
         // Watchdog-desync repair: the daemon's failsafe restores auto by
         // itself (suspend, hiccup >10s, daemon restart) while our demand

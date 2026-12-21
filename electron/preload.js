@@ -62,4 +62,7 @@ contextBridge.exposeInMainWorld('treemapDesktop', {
   onUpdateState(callback) {
     ipcRenderer.on('updates:state', (_event, state) => callback(state));
   },
+  onOpenUpdateModal(callback) {
+    ipcRenderer.on('updates:open', () => callback());
+  },
 });

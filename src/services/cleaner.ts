@@ -71,23 +71,29 @@ async function measureSize(p: string): Promise<number> {
 
 /**
  * JXA script using Foundation's native NSFileManager.trashItemAtURL:
- * moves every path in MACCLEANER_TRASH_PATHS (JSON array) to the real macOS
- * Trash (~/.Trash with Finder "Put Back" support) WITHOUT invoking Finder's
- * interactive UI — eliminating blocking "you don't have permission" alerts
- * and repeated Touch ID prompts on read-only cache files.
+ * reads a JSON array of paths from stdin (avoiding ARG_MAX/envp limits) and
+ * moves each to the real macOS Trash (~/.Trash with Finder "Put Back" support)
+ * WITHOUT invoking Finder's interactive UI — eliminating blocking permission
+ * alerts and repeated Touch ID prompts on read-only cache files.
+ *
+ * IMPORTANT: In JXA's Objective-C bridge, out-pointer (`^@`) parameters such as
+ * `resultingItemURL:(NSURL **)` MUST receive `Ref()`, NOT JS `null` (which
+ * throws `Error: Can't convert types.`).
  */
 const MAC_JXA_TRASH_SCRIPT = [
   "ObjC.import('Foundation');",
   'const fm = $.NSFileManager.defaultManager;',
-  "const raw = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey('MACCLEANER_TRASH_PATHS'));",
-  'const paths = JSON.parse(raw || "[]");',
+  'const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;',
+  'const raw = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding)) || "[]";',
+  'const paths = JSON.parse(raw);',
   'const out = [];',
   'for (let i = 0; i < paths.length; i++) {',
   '  const p = paths[i];',
   '  try {',
   '    const url = $.NSURL.fileURLWithPath(p);',
+  '    const outUrl = Ref();',
   '    const err = Ref();',
-  '    const ok = fm.trashItemAtURLResultingItemURLError(url, null, err);',
+  '    const ok = fm.trashItemAtURLResultingItemURLError(url, outUrl, err);',
   '    if (ok) {',
   '      out.push({ path: p, ok: true });',
   '    } else {',
@@ -106,14 +112,13 @@ const MAC_JXA_TRASH_SCRIPT = [
 
 function runMacJxaTrash(batch: string[], timeoutMs = 60000): Promise<Array<{ path: string; ok: boolean; reason?: string }>> {
   return new Promise((resolve, reject) => {
-    execFile(
+    const child = execFile(
       '/usr/bin/osascript',
       ['-l', 'JavaScript', '-e', MAC_JXA_TRASH_SCRIPT],
       {
         timeout: timeoutMs,
         windowsHide: true,
         maxBuffer: 8 * 1024 * 1024,
-        env: { ...process.env, MACCLEANER_TRASH_PATHS: JSON.stringify(batch) },
       },
       (err, stdout, stderr) => {
         if (err) {
@@ -129,48 +134,41 @@ function runMacJxaTrash(batch: string[], timeoutMs = 60000): Promise<Array<{ pat
         }
       }
     );
+    child.stdin?.on('error', () => { /* child may exit early on error */ });
+    child.stdin?.end(JSON.stringify(batch));
   });
 }
 
-async function trashOne(p: string): Promise<void> {
+async function trashOneNonDarwin(p: string): Promise<void> {
   // Confirm the path still exists (and learn file-vs-dir for Windows).
   const stat = await fsp.lstat(p); // throws ENOENT -> caught by caller
 
-  switch (process.platform) {
-    case 'darwin': {
-      const [res] = await runMacJxaTrash([p], 20000);
-      if (!res || !res.ok) throw new Error((res && res.reason) || 'Could not move to Trash');
-      return;
-    }
-    case 'win32': {
-      const method = stat.isDirectory() ? 'DeleteDirectory' : 'DeleteFile';
-      // FileIO.FileSystem routes through the Recycle Bin natively.
-      const ps = [
-        'Add-Type -AssemblyName Microsoft.VisualBasic;',
-        `[Microsoft.VisualBasic.FileIO.FileSystem]::${method}(`,
-        `[string]$env:TREEMAP_TRASH_TARGET,`,
-        `'OnlyErrorDialogs', 'SendToRecycleBin')`,
-      ].join(' ');
-      await new Promise<void>((resolve, reject) => {
-        execFile(
-          'powershell.exe',
-          ['-NoProfile', '-NonInteractive', '-Command', ps],
-          { timeout: 20000, windowsHide: true, env: { ...process.env, TREEMAP_TRASH_TARGET: p } },
-          (err, _stdout, stderr) => {
-            if (err) reject(new Error((stderr || err.message).trim()));
-            else resolve();
-          }
-        );
-      });
-      return;
-    }
-    default: {
-      // Linux & friends: freedesktop trash via gio (GLib), present on all
-      // mainstream desktop distros.
-      await run('gio', ['trash', p]);
-      return;
-    }
+  if (process.platform === 'win32') {
+    const method = stat.isDirectory() ? 'DeleteDirectory' : 'DeleteFile';
+    // FileIO.FileSystem routes through the Recycle Bin natively.
+    const ps = [
+      'Add-Type -AssemblyName Microsoft.VisualBasic;',
+      `[Microsoft.VisualBasic.FileIO.FileSystem]::${method}(`,
+      `[string]$env:TREEMAP_TRASH_TARGET,`,
+      `'OnlyErrorDialogs', 'SendToRecycleBin')`,
+    ].join(' ');
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', ps],
+        { timeout: 20000, windowsHide: true, env: { ...process.env, TREEMAP_TRASH_TARGET: p } },
+        (err, _stdout, stderr) => {
+          if (err) reject(new Error((stderr || err.message).trim()));
+          else resolve();
+        }
+      );
+    });
+    return;
   }
+
+  // Linux & friends: freedesktop trash via gio (GLib), present on all
+  // mainstream desktop distros.
+  await run('gio', ['trash', p]);
 }
 
 /** Move every path to the system trash; per-path failures don't abort the batch. */
@@ -187,7 +185,7 @@ export async function moveToTrash(paths: string[]): Promise<CleanResult> {
     // Measure BEFORE trashing so the number reflects what's actually removed.
     const size = await measureSize(p);
     try {
-      await trashOne(p);
+      await trashOneNonDarwin(p);
       deleted.push(p);
       freedBytes[p] = size;
     } catch (err) {
@@ -233,7 +231,6 @@ async function moveToTrashDarwin(paths: string[]): Promise<CleanResult> {
           deleted.push(p);
           freedBytes[p] = sizeOf.get(p) ?? 0;
         } else {
-          // Verify whether the item actually left its source before counting as failed.
           let gone = false;
           try {
             await fsp.lstat(p);
@@ -250,8 +247,20 @@ async function moveToTrashDarwin(paths: string[]): Promise<CleanResult> {
       }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
+      // Even on a batch timeout/error, verify which items actually moved before reporting failures.
       for (const p of batch) {
-        failed.push({ path: p, reason });
+        let gone = false;
+        try {
+          await fsp.lstat(p);
+        } catch (statErr) {
+          if ((statErr as NodeJS.ErrnoException).code === 'ENOENT') gone = true;
+        }
+        if (gone) {
+          deleted.push(p);
+          freedBytes[p] = sizeOf.get(p) ?? 0;
+        } else {
+          failed.push({ path: p, reason });
+        }
       }
     }
   }

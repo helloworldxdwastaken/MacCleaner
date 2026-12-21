@@ -343,6 +343,9 @@ final class Daemon {
                             "error": "rpm out of [min,max] (boost-only)"]
                 }
                 do {
+                    // Refresh before and after setBoost: an M3/M4 Ftst unlock
+                    // can take ~5s, and must not trip the 10s watchdog on fan 2.
+                    lastPetAt = Date()
                     try fans.setBoost(fan: fan, rpm: rpm)
                     activeBoost[fan] = clamped
                     boostOwner = connId
@@ -425,17 +428,14 @@ final class Daemon {
 
     /// Decide what to do with a recorded boost whose fan mode moved on while
     /// we weren't looking:
-    ///  * `.auto`      — firmware merely reverted (typical after wake): re-pin
-    ///                   our recorded target. That's the normal divergence.
-    ///  * `.thermalMgr` — the firmware thermal manager has taken the fan over
-    ///                   (thermal throttling). YIELD: drop our pin and let it
-    ///                   do its job. Re-pinning over a thermal takeover would
-    ///                   fight the firmware's hottest-temperature response,
-    ///                   so it is never done.
+    ///  * `.auto` / `.thermalMgr` — firmware reverted (typical after wake, or
+    ///    Apple Silicon's mode 3): re-pin our recorded target, never below the
+    ///    system's own current target.
     /// MUST be called on stateQueue (SMC access + activeBoost).
     private func reassertLocked() {
         guard !activeBoost.isEmpty else { return }
         var yieldFans: [Int] = []
+        var reasserted = false
         for (fan, target) in activeBoost {
             let current = fans.readFan(fan)
             switch current.mode {
@@ -446,9 +446,11 @@ final class Daemon {
                 // Re-pin, but never below the system's own current target.
                 let rpm = max(target, current.targetRpm)
                 log("fan \(fan) diverged (mode=\(current.mode.label)); re-asserting \(Int(rpm)) rpm")
+                reasserted = true
                 if (try? fans.setBoost(fan: fan, rpm: rpm)) == nil { yieldFans.append(fan) }
             }
         }
+        if reasserted { lastPetAt = Date() }
         for fan in yieldFans {
             activeBoost.removeValue(forKey: fan)
         }

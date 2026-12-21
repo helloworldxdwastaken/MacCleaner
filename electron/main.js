@@ -549,16 +549,52 @@ async function refreshTray() {
 
 /* ──────────────────────── Growth notifications ──────────────────────── */
 
+/** Retain live Notification instances until close/click so V8 GC never kills click callbacks. */
+const activeNotifications = new Set();
+
+function showRetainedNotification(opts, onClick) {
+  if (!Notification.isSupported()) return false;
+  const n = new Notification(opts);
+  activeNotifications.add(n);
+  const release = () => activeNotifications.delete(n);
+  n.once('close', release);
+  n.once('failed', release);
+  n.once('click', () => {
+    release();
+    if (onClick) onClick();
+  });
+  n.show();
+  return true;
+}
+
 function wireGrowthNotifications() {
   onGrowthAlert((alert) => {
-    if (!Notification.isSupported()) return;
-    const n = new Notification({
-      title: 'MacCleaner — folder growing fast',
-      body: alert.message,
-    });
-    n.on('click', showMainWindow);
-    n.show();
+    showRetainedNotification(
+      {
+        title: 'MacCleaner — folder growing fast',
+        body: alert.message,
+      },
+      showMainWindow
+    );
   });
+}
+
+/** Reveal the main window and force the in-app update modal open (even if previously dismissed). */
+function openUpdateModalInRenderer() {
+  const wasReady = mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isLoading();
+  showMainWindow();
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const deliver = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    try {
+      mainWindow.webContents.send('updates:state', getPublicUpdateState());
+      mainWindow.webContents.send('updates:open');
+    } catch {
+      /* window closing */
+    }
+  };
+  if (wasReady) deliver();
+  else mainWindow.webContents.once('did-finish-load', deliver);
 }
 
 /* ───────────────────────────── Auto-update ─────────────────────────────
@@ -669,16 +705,16 @@ function cleanupStagedInstall() {
 
 function notifyUpdate(body, onClick) {
   if (!autoUpdatesEnabled()) return;
-  if (!Notification.isSupported()) {
+  const shown = showRetainedNotification(
+    { title: 'MacCleaner — update available', body },
+    () => {
+      openUpdateModalInRenderer();
+      if (onClick) onClick();
+    }
+  );
+  if (!shown) {
     console.log('[treemap] update notice:', body);
-    return;
   }
-  const n = new Notification({ title: 'MacCleaner — update available', body });
-  n.on('click', () => {
-    showMainWindow();
-    if (onClick) onClick();
-  });
-  n.show();
 }
 
 function execFileAsync(cmd, args, timeoutMs = 60_000) {
@@ -693,20 +729,23 @@ function execFileAsync(cmd, args, timeoutMs = 60_000) {
 /**
  * Probe whether the running macOS `.app` bundle has a real Developer ID
  * TeamIdentifier (required by Squirrel.Mac). Ad-hoc signed builds report
- * `TeamIdentifier=not set` and use the verified `mac-zip` pipeline instead.
+ * `Signature=adhoc` / `TeamIdentifier=not set` and use the verified `mac-zip` pipeline instead.
  */
 async function hasMacDeveloperTeamId(appPath) {
   if (process.platform !== 'darwin' || !appPath) return false;
   if (macHasTeamIdCache !== null) return macHasTeamIdCache;
   try {
     // codesign -dv writes signature details to stderr.
-    const out = await new Promise((resolve) => {
-      execFile('/usr/bin/codesign', ['-dv', appPath], { timeout: 6_000 }, (_err, stdout, stderr) => {
-        resolve(`${stdout || ''}\n${stderr || ''}`);
+    const ok = await new Promise((resolve) => {
+      execFile('/usr/bin/codesign', ['-dv', appPath], { timeout: 6_000 }, (err, stdout, stderr) => {
+        if (err) return resolve(false);
+        const out = `${stdout || ''}\n${stderr || ''}`;
+        if (/^Signature=adhoc$/m.test(out)) return resolve(false);
+        const m = out.match(/^TeamIdentifier=(.+)$/m);
+        resolve(!!(m && m[1].trim() && m[1].trim().toLowerCase() !== 'not set'));
       });
     });
-    const m = out.match(/^TeamIdentifier=(.+)$/m);
-    macHasTeamIdCache = !!(m && m[1].trim() && m[1].trim().toLowerCase() !== 'not set');
+    macHasTeamIdCache = ok;
   } catch {
     macHasTeamIdCache = false;
   }
@@ -735,6 +774,7 @@ function fetchHttpsText(url, { maxBytes = 256 * 1024, timeoutMs = 15_000, valida
         method: 'GET',
         url,
         redirect: 'manual',
+        cache: 'no-store',
         headers: { 'User-Agent': 'MacCleaner-Updater', Accept: 'application/vnd.github+json, */*' },
       });
     } catch (err) {
@@ -828,6 +868,7 @@ function downloadAssetToFile(url, destPath, expectedSize, onProgress) {
         method: 'GET',
         url,
         redirect: 'manual',
+        cache: 'no-store',
         headers: { 'User-Agent': 'MacCleaner-Updater', Accept: 'application/octet-stream' },
       });
     } catch (err) {
@@ -879,7 +920,9 @@ function downloadAssetToFile(url, destPath, expectedSize, onProgress) {
         finish(err);
       });
 
+      let streamPaused = false;
       res.on('data', (chunk) => {
+        if (settled) return;
         bumpIdle();
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         transferred += buf.byteLength;
@@ -888,7 +931,14 @@ function downloadAssetToFile(url, destPath, expectedSize, onProgress) {
           return finish(new Error('Update archive exceeds maximum allowed size'));
         }
         hash.update(buf);
-        outStream.write(buf);
+        if (!outStream.write(buf) && !streamPaused && typeof res.pause === 'function') {
+          streamPaused = true;
+          res.pause();
+          outStream.once('drain', () => {
+            streamPaused = false;
+            if (!settled && typeof res.resume === 'function') res.resume();
+          });
+        }
         const now = Date.now();
         if (now - lastTickAt >= 180) {
           const dt = Math.max(0.05, (now - lastTickAt) / 1000);
@@ -904,9 +954,15 @@ function downloadAssetToFile(url, destPath, expectedSize, onProgress) {
       res.on('error', (err) => finish(err));
       res.on('end', () => {
         if (settled) return;
-        outStream.end(() => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        // Wait for 'close' so the file descriptor is fully flushed and closed before ditto opens it.
+        outStream.once('close', () => {
           finish(null, { sha512: hash.digest('base64'), bytes: transferred });
         });
+        outStream.end();
       });
     });
 
@@ -979,20 +1035,21 @@ function wireAutoUpdaterEvents(autoUpdater) {
       error: null,
     });
     if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || !mainWindow.isFocused()) {
-      notifyUpdate(`Version ${version} is ready — open MacCleaner to quit and install.`);
+      notifyUpdate(`Version ${version} is ready — click to quit and install.`);
     }
   });
 
   autoUpdater.on('error', (err) => {
     const msg = (err && (err.message || String(err))) || 'Update failed';
     if (updateState.mode !== 'electron-updater') return;
+    const wasActive = updateDownloading || updateState.status === 'installing';
     if (/sign|signature|unsigned|staging|checksum/i.test(msg)) {
       fallbackMode = true;
       // On macOS, seamlessly degrade to verified mac-zip ONLY when both .zip and latest-mac.yml exist.
       if (canUseVerifiedMacZip()) {
-        pushUpdateState({ mode: 'mac-zip', bundleNote: null });
-        if (updateDownloading) {
-          updateDownloading = false;
+        updateDownloading = false;
+        pushUpdateState({ status: 'available', mode: 'mac-zip', bundleNote: null, progress: null, error: null });
+        if (wasActive) {
           downloadAvailableUpdate().catch(() => {});
         }
         return;
@@ -1001,7 +1058,7 @@ function wireAutoUpdaterEvents(autoUpdater) {
       pushUpdateState({ status: 'available', mode: 'external', progress: null, error: null });
       return;
     }
-    if (updateDownloading) {
+    if (wasActive) {
       updateDownloading = false;
       pushUpdateState({ status: 'error', progress: null, error: msg });
     } else {
@@ -1086,7 +1143,13 @@ async function performUpdateCheck({ manual = false } = {}) {
           mode = 'mac-zip';
         } else {
           mode = 'external';
-          bundleNote = bundle.reason || (!ymlAsset && zipAsset ? 'Release checksum manifest (latest-mac.yml) is not yet published.' : null);
+          if (bundle.reason) {
+            bundleNote = bundle.reason;
+          } else if (!zipAsset && process.arch !== 'arm64') {
+            bundleNote = 'Automatic in-app updates currently support Apple Silicon Macs. Open the release page to download manually.';
+          } else if (!ymlAsset && zipAsset) {
+            bundleNote = 'Release checksum manifest (latest-mac.yml) is not yet published.';
+          }
         }
       }
     } else if (process.platform === 'win32' && autoUpdater && !fallbackMode) {
@@ -1170,7 +1233,7 @@ async function downloadAvailableUpdate() {
       const msg = (err && (err.message || String(err))) || 'Download failed';
       if (/sign|signature|unsigned|staging|checksum/i.test(msg) && canUseVerifiedMacZip()) {
         fallbackMode = true;
-        pushUpdateState({ mode: 'mac-zip', bundleNote: null });
+        pushUpdateState({ status: 'available', mode: 'mac-zip', bundleNote: null, progress: null, error: null });
         downloadAvailableUpdate().catch(() => {});
         return;
       }
@@ -1258,25 +1321,34 @@ async function downloadAvailableUpdate() {
       throw new Error('Update archive contains an invalid or symlinked app bundle');
     }
 
-    const { stdout: plistJson } = await execFileAsync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath], 10_000);
-    const meta = JSON.parse(plistJson);
-    if (meta.CFBundleIdentifier !== APP_BUNDLE_ID) {
-      throw new Error(`Unexpected bundle identifier: ${meta.CFBundleIdentifier || 'missing'}`);
+    // Use `plutil -extract ... raw` so plists with <data>/<date> entries never break JSON conversion.
+    const [{ stdout: rawBundleId }, { stdout: rawShortVer }] = await Promise.all([
+      execFileAsync('/usr/bin/plutil', ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', plistPath], 10_000),
+      execFileAsync('/usr/bin/plutil', ['-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', plistPath], 10_000),
+    ]);
+    const bundleId = rawBundleId.trim();
+    const shortVer = rawShortVer.trim();
+    if (bundleId !== APP_BUNDLE_ID) {
+      throw new Error(`Unexpected bundle identifier: ${bundleId || 'missing'}`);
     }
-    if (typeof meta.CFBundleShortVersionString !== 'string' || meta.CFBundleShortVersionString.trim() !== targetVersion) {
-      throw new Error(`Downloaded version (${meta.CFBundleShortVersionString || 'missing'}) did not match expected (${targetVersion})`);
+    if (shortVer !== targetVersion) {
+      throw new Error(`Downloaded version (${shortVer || 'missing'}) did not match expected (${targetVersion})`);
     }
 
     // Remove the zip now that the verified .app is extracted.
     try { fs.unlinkSync(zipPath); } catch {}
 
     stagedInstall = { stagedApp, targetApp: bundle.appPath, stagingDir, version: targetVersion };
-    return pushUpdateState({
+    const readySnap = pushUpdateState({
       status: 'ready',
       version: targetVersion,
       progress: { percent: 100, transferred: dl.bytes, total: dl.bytes, bytesPerSecond: 0, stage: 'ready' },
       error: null,
     });
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || !mainWindow.isFocused()) {
+      notifyUpdate(`Version ${targetVersion} is ready — click to quit and install.`);
+    }
+    return readySnap;
   } catch (err) {
     if (stagingDir) {
       try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
@@ -1325,12 +1397,14 @@ async function installDownloadedUpdate() {
     }
 
     try {
+      const logFile = path.join(os.homedir(), 'Library', 'Logs', 'MacCleaner', 'update.log');
       const script = buildMacReplaceScript({
         pid: process.pid,
         stagedApp,
         targetApp,
         stagingDir,
         needsAdmin,
+        logFile,
       });
       const scriptPath = path.join(stagingDir, 'apply-update.sh');
       fs.writeFileSync(scriptPath, script, { mode: 0o700 });
@@ -1343,8 +1417,13 @@ async function installDownloadedUpdate() {
       child.unref();
 
       // Give IPC response a tick to deliver 'installing' state, then quit cleanly.
+      // Add a 3.5s app.exit(0) backstop so an open socket/timer can never wedge
+      // the quit while apply-update.sh is waiting for our PID to exit.
       setTimeout(() => {
-        if (updateState.status === 'installing') app.quit();
+        if (updateState.status === 'installing') {
+          app.quit();
+          setTimeout(() => app.exit(0), 3_500);
+        }
       }, 150);
       return getPublicUpdateState();
     } catch (err) {

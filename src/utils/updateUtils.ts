@@ -304,9 +304,18 @@ function asQuote(s: string): string {
 }
 
 /**
- * Build a detached macOS shell script that waits for the current PID to quit,
- * atomically swaps `targetApp` with `stagedApp` (with backup + rollback), clears
- * `com.apple.quarantine`, cleans up `stagingDir`, and relaunches `targetApp`.
+ * Build a detached macOS shell script that:
+ *   1. Waits up to 30s for the current PID to exit cleanly.
+ *   2. Attempts an atomic swap of `targetApp` with `stagedApp` (with backup +
+ *      rollback). If unprivileged swap fails (e.g. macOS 13+ App Management TCC
+ *      EPERM on `/Applications`), automatically retries once via a single native
+ *      macOS administrator prompt (`osascript ... with administrator privileges`).
+ *   3. Treats post-swap backup deletion as best-effort so `xattr` quarantine
+ *      clearing and `/usr/bin/open -n` relaunch ALWAYS run once the new bundle
+ *      is in place.
+ *   4. Always relaunches `targetApp` (new version on success, existing version
+ *      if the user cancelled or swap failed) so MacCleaner never vanishes dead,
+ *      writes a diagnostic trace to `logFile` when provided, and removes `stagingDir`.
  */
 export function buildMacReplaceScript(opts: {
   pid: number;
@@ -314,14 +323,26 @@ export function buildMacReplaceScript(opts: {
   targetApp: string;
   stagingDir: string;
   needsAdmin: boolean;
+  logFile?: string;
 }): string {
-  const { pid, stagedApp, targetApp, stagingDir, needsAdmin } = opts;
+  const { pid, stagedApp, targetApp, stagingDir, needsAdmin, logFile } = opts;
   if (!Number.isInteger(pid) || pid <= 0) {
     throw new Error('Invalid PID for macOS update script');
   }
   for (const p of [stagedApp, targetApp, stagingDir]) {
     if (typeof p !== 'string' || !p.startsWith('/') || p === '/' || /[\0\r\n]/.test(p) || p.split('/').includes('..')) {
       throw new Error('Invalid path for macOS update script');
+    }
+  }
+  if (logFile !== undefined) {
+    if (
+      typeof logFile !== 'string' ||
+      !logFile.startsWith('/') ||
+      logFile.endsWith('/') ||
+      /[\0\r\n]/.test(logFile) ||
+      logFile.split('/').includes('..')
+    ) {
+      throw new Error('Invalid logFile for macOS update script');
     }
   }
   const normStage = stagingDir.replace(/\/+$/, '');
@@ -333,35 +354,85 @@ export function buildMacReplaceScript(opts: {
   }
 
   const backupApp = `${targetApp}.prev-${pid}`;
+  const qTarget = shQuote(targetApp);
+  const qBackup = shQuote(backupApp);
+  const qStaged = shQuote(stagedApp);
+  // Core atomic swap: backup existing (only if targetApp is still present, so a
+  // retry after a failed unprivileged rollback never deletes the only surviving
+  // backup) -> move staged into place (rollback on error). Backup cleanup and
+  // xattr clear are best-effort so a lingering handle can never block relaunch.
   const swapCmd = [
-    `rm -rf -- ${shQuote(backupApp)}`,
-    `mv -- ${shQuote(targetApp)} ${shQuote(backupApp)}`,
-    `(mv -- ${shQuote(stagedApp)} ${shQuote(targetApp)} || (rm -rf -- ${shQuote(targetApp)} && mv -- ${shQuote(backupApp)} ${shQuote(targetApp)}; exit 1))`,
-    `rm -rf -- ${shQuote(backupApp)}`,
-    `(/usr/bin/xattr -dr com.apple.quarantine ${shQuote(targetApp)} 2>/dev/null || true)`,
+    `(if [ -e ${qTarget} ]; then /bin/rm -rf -- ${qBackup} && /bin/mv -- ${qTarget} ${qBackup}; fi)`,
+    `(/bin/mv -- ${qStaged} ${qTarget} || { /bin/rm -rf -- ${qTarget}; if [ -e ${qBackup} ]; then /bin/mv -- ${qBackup} ${qTarget}; fi; exit 1; })`,
+    `(/bin/rm -rf -- ${qBackup} 2>/dev/null || true)`,
+    `(/usr/bin/xattr -dr com.apple.quarantine ${qTarget} 2>/dev/null || true)`,
   ].join(' && ');
 
-  const installBlock = needsAdmin
-    ? `/usr/bin/osascript -e ${shQuote(`do shell script "${asQuote(swapCmd)}" with administrator privileges`)}`
-    : swapCmd;
+  const adminCmd = `/usr/bin/osascript -e ${shQuote(`do shell script "${asQuote(swapCmd)}" with administrator privileges`)}`;
+
+  // If POSIX check already detected admin is needed, go straight to admin prompt;
+  // otherwise try unprivileged first and automatically fall back to admin prompt
+  // if macOS 13+ App Management TCC rejects modifying /Applications with EPERM.
+  const swapLines = needsAdmin
+    ? [
+        'log "running elevated swap"',
+        `if ${adminCmd}; then`,
+        '  SWAP_OK=1',
+        'fi',
+      ]
+    : [
+        'log "trying unprivileged swap"',
+        `if (${swapCmd}); then`,
+        '  SWAP_OK=1',
+        'else',
+        '  log "unprivileged swap failed (likely macOS App Management TCC) — retrying with admin prompt"',
+        `  if ${adminCmd}; then`,
+        '    SWAP_OK=1',
+        '  fi',
+        'fi',
+      ];
+
+  const logRedirect = logFile
+    ? [
+        `/bin/mkdir -p -- ${shQuote(logFile.slice(0, logFile.lastIndexOf('/')) || '/')} 2>/dev/null || true`,
+        `if ( : >> ${shQuote(logFile)} ) 2>/dev/null; then`,
+        `  exec >> ${shQuote(logFile)} 2>&1`,
+        'fi',
+      ]
+    : [];
 
   return [
     '#!/bin/sh',
     'set -u',
+    ...logRedirect,
+    'log() { printf "[%s] %s\\n" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$1"; }',
     `PID=${pid}`,
+    `TARGET=${qTarget}`,
+    'log "updater started for pid=$PID target=$TARGET"',
     'i=0',
     'while /bin/kill -0 "$PID" 2>/dev/null; do',
     '  /bin/sleep 0.2',
     '  i=$((i + 1))',
     '  if [ "$i" -ge 150 ]; then',
-    `    rm -rf -- ${shQuote(normStage)}`,
+    '    log "timed out waiting for old process to exit"',
+    `    /bin/rm -rf -- ${shQuote(normStage)}`,
     '    exit 1',
     '  fi',
     'done',
-    `if ${installBlock}; then`,
-    `  /usr/bin/open -n ${shQuote(targetApp)}`,
+    '/bin/sleep 0.4',
+    'SWAP_OK=0',
+    ...swapLines,
+    'if [ "$SWAP_OK" -eq 1 ]; then',
+    '  log "swap succeeded — relaunching updated app"',
+    `  (/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f ${qTarget} 2>/dev/null || true)`,
+    'else',
+    '  log "swap failed or cancelled — relaunching existing app"',
     'fi',
-    `rm -rf -- ${shQuote(normStage)}`,
+    `if [ -d ${qTarget} ]; then`,
+    `  /usr/bin/open -n ${qTarget}`,
+    'fi',
+    `/bin/rm -rf -- ${shQuote(normStage)}`,
+    'log "updater finished"',
     '',
   ].join('\n');
 }

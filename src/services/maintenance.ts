@@ -5,7 +5,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { withFileLock } from './storage';
 import { sanitizePath, isInside } from '../utils/pathSanitizer';
-import { readPlistObject } from '../utils/plist';
+import { readPlistObject, parsePlistXmlTopLevel } from '../utils/plist';
 import { AppError } from '../middleware/errorHandler';
 import { LaunchAgent, LaunchAgentScope, MacOsUpdatesStatus } from '../models/types';
 
@@ -57,7 +57,7 @@ function run(cmd: string, args: string[], timeoutMs = 20000): Promise<string> {
 
 /** Escape a string for embedding inside an AppleScript double-quoted literal. */
 function appleScriptString(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\r').replace(/\n/g, '\\n');
 }
 
 export interface MaintenanceResult {
@@ -873,19 +873,69 @@ function launchDomainForScope(scope: LaunchAgentScope, uid: number): string {
 }
 
 /**
- * Whether a LaunchAgent / LaunchDaemon is currently loaded/enabled in its
- * launchd domain. Falls back to the plist's own `Disabled` key when launchctl
- * can't answer.
+ * Parse `launchctl print-disabled <domain>` into a label → disabled map.
+ * Returns an empty map if the command fails.
  */
-async function launchAgentEnabled(label: string, disabledKey: boolean, domain: string): Promise<boolean | null> {
+async function readDisabledOverrides(domain: string): Promise<Map<string, boolean>> {
+  const map = new Map<string, boolean>();
+  try {
+    const out = await run('launchctl', ['print-disabled', domain], 5000);
+    for (const line of out.split('\n')) {
+      const m = /^\s*"([^"]+)"\s*=>\s*(enabled|disabled|true|false)/i.exec(line);
+      if (!m) continue;
+      const val = m[2].toLowerCase();
+      map.set(m[1], val === 'disabled' || val === 'true');
+    }
+  } catch {
+    /* best effort */
+  }
+  return map;
+}
+
+/**
+ * Whether a LaunchAgent / LaunchDaemon is currently loaded/enabled in its
+ * launchd domain. Falls back to `print-disabled` overrides and the plist's own
+ * `Disabled` key when `launchctl print` can't answer.
+ */
+async function launchAgentEnabled(
+  label: string,
+  disabledKey: boolean,
+  domain: string,
+  disabledMap?: Map<string, boolean>
+): Promise<boolean | null> {
   try {
     await run('launchctl', ['print', `${domain}/${label}`], 5000);
     return true; // present in the domain → loaded
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (/could not find|no such|not find service|\b113\b|\b165\b/i.test(msg)) return false;
+    if (disabledMap?.has(label)) return !disabledMap.get(label);
     return disabledKey ? false : null;
   }
+}
+
+/** Poll launchd briefly after bootout — exit 36 ("Operation now in progress") tears down asynchronously. */
+async function waitUntilUnloaded(label: string, domain: string): Promise<boolean> {
+  for (let i = 0; i < 5; i++) {
+    const still = await launchAgentEnabled(label, true, domain);
+    if (still !== true) return true;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return (await launchAgentEnabled(label, true, domain)) !== true;
+}
+
+/** Bounded-concurrency mapper so listing 100+ plists never spawns 100 processes at once. */
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const idx = next++;
+      results[idx] = await fn(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 function launchDirs(): Array<{ dir: string; scope: LaunchAgentScope }> {
@@ -907,49 +957,57 @@ export async function listLaunchAgents(): Promise<LaunchAgent[]> {
   const uid = os.userInfo().uid;
   const dirs = launchDirs();
 
-  const perDir = await Promise.all(
-    dirs.map(async ({ dir, scope }) => {
-      let entries: string[];
-      try {
-        entries = await fsp.readdir(dir);
-      } catch {
-        return [] as LaunchAgent[];
+  // Fetch launchd disabled-override maps once per domain (2 calls total).
+  const [guiDisabled, sysDisabled] = await Promise.all([
+    readDisabledOverrides(`gui/${uid}`),
+    readDisabledOverrides('system'),
+  ]);
+
+  const candidates: Array<{ file: string; dir: string; scope: LaunchAgentScope; domain: string; disabledMap: Map<string, boolean> }> = [];
+  for (const { dir, scope } of dirs) {
+    let entries: string[];
+    try {
+      entries = await fsp.readdir(dir);
+    } catch {
+      continue;
+    }
+    const domain = launchDomainForScope(scope, uid);
+    const disabledMap = scope === 'system-daemon' ? sysDisabled : guiDisabled;
+    for (const file of entries) {
+      if (file.toLowerCase().endsWith('.plist')) {
+        candidates.push({ file, dir, scope, domain, disabledMap });
       }
-      const plists = entries.filter((n) => n.toLowerCase().endsWith('.plist'));
-      const domain = launchDomainForScope(scope, uid);
-      const built = await Promise.all(
-        plists.map(async (file): Promise<LaunchAgent | null> => {
-          const stem = file.replace(/\.plist$/i, '');
-          if (PROTECTED_LAUNCH_LABEL_RE.test(stem)) return null;
-          const full = path.join(dir, file);
-          const stat = await fsp.lstat(full).catch(() => null);
-          if (!stat || stat.isSymbolicLink() || !stat.isFile()) return null;
-          const j = await readPlistJson(full);
-          const label = typeof j.Label === 'string' && j.Label.trim() ? j.Label.trim() : stem;
-          if (!label || PROTECTED_LAUNCH_LABEL_RE.test(label) || !LAUNCH_LABEL_RE.test(label)) return null;
+    }
+  }
 
-          let program: string | null = null;
-          const args = j.ProgramArguments;
-          if (Array.isArray(args) && typeof args[0] === 'string') program = args[0];
-          else if (typeof j.Program === 'string') program = j.Program;
+  const built = await mapLimit(candidates, 8, async ({ file, dir, scope, domain, disabledMap }): Promise<LaunchAgent | null> => {
+    const stem = file.replace(/\.plist$/i, '');
+    if (PROTECTED_LAUNCH_LABEL_RE.test(stem)) return null;
+    const full = path.join(dir, file);
+    const stat = await fsp.lstat(full).catch(() => null);
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) return null;
+    const j = await readPlistJson(full);
+    const label = typeof j.Label === 'string' && j.Label.trim() ? j.Label.trim() : stem;
+    if (!label || PROTECTED_LAUNCH_LABEL_RE.test(label) || !LAUNCH_LABEL_RE.test(label)) return null;
 
-          const disabledKey = j.Disabled === true;
-          return {
-            label,
-            path: full,
-            program,
-            runAtLoad: j.RunAtLoad === true,
-            keepAlive: j.KeepAlive === true || (j.KeepAlive != null && typeof j.KeepAlive === 'object'),
-            enabled: await launchAgentEnabled(label, disabledKey, domain),
-            scope,
-          };
-        })
-      );
-      return built.filter((a): a is LaunchAgent => a !== null);
-    })
-  );
+    let program: string | null = null;
+    const args = j.ProgramArguments;
+    if (Array.isArray(args) && typeof args[0] === 'string') program = args[0];
+    else if (typeof j.Program === 'string') program = j.Program;
 
-  const agents = perDir.flat();
+    const disabledKey = j.Disabled === true;
+    return {
+      label,
+      path: full,
+      program,
+      runAtLoad: j.RunAtLoad === true,
+      keepAlive: j.KeepAlive === true || (j.KeepAlive != null && typeof j.KeepAlive === 'object'),
+      enabled: await launchAgentEnabled(label, disabledKey, domain, disabledMap),
+      scope,
+    };
+  });
+
+  const agents = built.filter((a): a is LaunchAgent => a !== null);
   agents.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }));
   return agents;
 }
@@ -1020,10 +1078,11 @@ export async function setLaunchAgentEnabled(
 
   const uid = os.userInfo().uid;
   const domain = launchDomainForScope(matched.scope, uid);
+  const target = `${domain}/${label}`;
 
   if (matched.scope === 'user') {
     if (enabled) {
-      await run('launchctl', ['enable', `${domain}/${label}`], 8000).catch(() => {});
+      await run('launchctl', ['enable', target], 8000).catch(() => {});
       try {
         await run('launchctl', ['bootstrap', domain, cleanPath], 8000);
       } catch (err) {
@@ -1031,12 +1090,22 @@ export async function setLaunchAgentEnabled(
         if (alreadyLoaded !== true) throw err;
       }
     } else {
-      await run('launchctl', ['disable', `${domain}/${label}`], 8000).catch(() => {});
+      await run('launchctl', ['disable', target], 8000).catch(() => {});
+      let bootoutErr: unknown = null;
       try {
-        await run('launchctl', ['bootout', domain, cleanPath], 8000);
-      } catch (err) {
-        const stillLoaded = await launchAgentEnabled(label, true, domain);
-        if (stillLoaded === true) throw err;
+        await run('launchctl', ['bootout', target], 8000);
+      } catch {
+        try {
+          await run('launchctl', ['bootout', domain, cleanPath], 8000);
+        } catch (err2) {
+          bootoutErr = err2;
+        }
+      }
+      // launchctl bootout often exits 36 ("Operation now in progress") while tearing down asynchronously.
+      const unloaded = await waitUntilUnloaded(label, domain);
+      if (!unloaded && bootoutErr) throw bootoutErr;
+      if (!unloaded) {
+        throw new AppError(500, 'LAUNCH_AGENT_FAILED', `${label} is still running (may be managed by macOS System Settings)`);
       }
     }
     return { ok: true };
@@ -1045,31 +1114,36 @@ export async function setLaunchAgentEnabled(
   // System-wide agent/daemon (/Library/LaunchAgents or /Library/LaunchDaemons)
   // requires administrator privileges via native macOS authorization dialog.
   // Require enable/disable to succeed, tolerate only idempotent bootstrap/bootout
-  // errors, and verify post-toggle state so real failures never report ok:true.
-  const target = `${domain}/${label}`;
+  // errors (including exit 36 = EINPROGRESS), and verify post-toggle state.
   const qTarget = shellQuote(target);
   const qDomain = shellQuote(domain);
   const qPath = shellQuote(cleanPath);
   const cmd = enabled
     ? `/bin/launchctl enable ${qTarget} && (/bin/launchctl bootstrap ${qDomain} ${qPath} || /bin/launchctl print ${qTarget} >/dev/null 2>&1)`
-    : `/bin/launchctl disable ${qTarget} && (/bin/launchctl bootout ${qDomain} ${qPath} || ! /bin/launchctl print ${qTarget} >/dev/null 2>&1)`;
+    : `/bin/launchctl disable ${qTarget} && (rc=0; /bin/launchctl bootout ${qTarget} 2>/dev/null || rc=$?; if [ "$rc" -ne 0 ] && [ "$rc" -ne 36 ]; then rc=0; /bin/launchctl bootout ${qDomain} ${qPath} 2>/dev/null || rc=$?; fi; [ "$rc" -eq 0 ] || [ "$rc" -eq 36 ] || ! /bin/launchctl print ${qTarget} >/dev/null 2>&1)`;
   const res = await runAsAdmin(cmd);
   if (res.cancelled) return { ok: false, cancelled: true };
   if (res.error) throw new AppError(500, 'LAUNCH_AGENT_FAILED', res.error);
-  const after = await launchAgentEnabled(label, !enabled, domain);
-  if (enabled && after === false) {
-    throw new AppError(500, 'LAUNCH_AGENT_FAILED', `Could not start ${label} in ${domain}`);
-  }
-  if (!enabled && after === true) {
-    throw new AppError(500, 'LAUNCH_AGENT_FAILED', `${label} is still running (may be managed by macOS System Settings)`);
+  if (enabled) {
+    const after = await launchAgentEnabled(label, false, domain);
+    if (after === false) {
+      throw new AppError(500, 'LAUNCH_AGENT_FAILED', `Could not start ${label} in ${domain}`);
+    }
+  } else {
+    const unloaded = await waitUntilUnloaded(label, domain);
+    if (!unloaded) {
+      throw new AppError(500, 'LAUNCH_AGENT_FAILED', `${label} is still running (may be managed by macOS System Settings)`);
+    }
   }
   return { ok: true };
 }
 
 /* ---------- macOS Automatic Updates control ---------- */
 
-const SW_UPDATE_PLIST = '/Library/Preferences/com.apple.SoftwareUpdate.plist';
-const COMMERCE_PLIST = '/Library/Preferences/com.apple.commerce.plist';
+const SW_UPDATE_DOMAIN = '/Library/Preferences/com.apple.SoftwareUpdate';
+const COMMERCE_DOMAIN = '/Library/Preferences/com.apple.commerce';
+const SW_UPDATE_PLIST = `${SW_UPDATE_DOMAIN}.plist`;
+const COMMERCE_PLIST = `${COMMERCE_DOMAIN}.plist`;
 
 /** Interpret a plist boolean (native bool or legacy 0/1 integer) with fallback. */
 export function parsePlistBool(value: unknown, fallback: boolean): boolean {
@@ -1078,12 +1152,30 @@ export function parsePlistBool(value: unknown, fallback: boolean): boolean {
   return fallback;
 }
 
+/**
+ * Read a macOS preference domain through `defaults export` so we see live
+ * `cfprefsd` state immediately after `defaults write` (raw plist files on disk
+ * can lag behind `cfprefsd` caching). Falls back to reading the plist directly.
+ */
+async function readDefaultsDomain(domain: string, fallbackPlist: string): Promise<Record<string, unknown>> {
+  try {
+    const xml = await run('/usr/bin/defaults', ['export', domain, '-'], 5000);
+    if (xml && xml.includes('<dict')) return parsePlistXmlTopLevel(xml);
+  } catch {
+    /* domain may not exist yet or defaults export failed — fall back to plist */
+  }
+  return readPlistJson(fallbackPlist);
+}
+
 /** Read current macOS Software Update automation preferences (read-only, no sudo). */
 export async function getMacOsUpdatesStatus(): Promise<MacOsUpdatesStatus> {
   if (process.platform !== 'darwin') {
     throw new AppError(409, 'NOT_MACOS', 'macOS update settings are only available on macOS');
   }
-  const [sw, commerce] = await Promise.all([readPlistJson(SW_UPDATE_PLIST), readPlistJson(COMMERCE_PLIST)]);
+  const [sw, commerce] = await Promise.all([
+    readDefaultsDomain(SW_UPDATE_DOMAIN, SW_UPDATE_PLIST),
+    readDefaultsDomain(COMMERCE_DOMAIN, COMMERCE_PLIST),
+  ]);
   return {
     automaticCheck: parsePlistBool(sw.AutomaticCheckEnabled, true),
     automaticDownload: parsePlistBool(sw.AutomaticDownload, true),
@@ -1107,10 +1199,10 @@ export async function setMacOsUpdatesEnabled(
   }
   const flag = enabled ? 'TRUE' : 'FALSE';
   const cmd = [
-    `/usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool ${flag}`,
-    `/usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool ${flag}`,
-    `/usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool ${flag}`,
-    `/usr/bin/defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool ${flag}`,
+    `/usr/bin/defaults write ${SW_UPDATE_DOMAIN} AutomaticCheckEnabled -bool ${flag}`,
+    `/usr/bin/defaults write ${SW_UPDATE_DOMAIN} AutomaticDownload -bool ${flag}`,
+    `/usr/bin/defaults write ${SW_UPDATE_DOMAIN} AutomaticallyInstallMacOSUpdates -bool ${flag}`,
+    `/usr/bin/defaults write ${COMMERCE_DOMAIN} AutoUpdate -bool ${flag}`,
   ].join(' && ');
   const res = await runAsAdmin(cmd);
   const status = await getMacOsUpdatesStatus();

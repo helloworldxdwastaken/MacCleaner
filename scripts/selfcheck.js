@@ -249,6 +249,13 @@ assert.ok(isStagedUpdateEntry('macOSUpdate.pkg', false));
 assert.strictEqual(appleScriptString('a\\b"c\rd\ne'), 'a\\\\b\\"c\\rd\\ne');
 assert.strictEqual(parseAdminExitMarker('noise\n__MACCLEANER_RM_RC=0\n__MACCLEANER_TM_RC=2\n', '__MACCLEANER_RM_RC'), 0);
 assert.strictEqual(parseAdminExitMarker('noise\r__MACCLEANER_RM_RC=0\r__MACCLEANER_TM_RC=2\r', '__MACCLEANER_TM_RC'), 2);
+assert.strictEqual(
+  parseAdminExitMarker('__MACCLEANER_RM_RC=0\nlater output\n__MACCLEANER_RM_RC=1\n', '__MACCLEANER_RM_RC'),
+  1,
+  'returns the last marker match'
+);
+assert.strictEqual(parseAdminExitMarker('a.b=7\n', 'a.b'), 7, 'escapes regex metacharacters in key');
+assert.strictEqual(parseAdminExitMarker('axb=7\n', 'a.b'), null, 'dot in key is literal');
 assert.strictEqual(parseAdminExitMarker('no marker', '__MACCLEANER_RM_RC'), null);
 console.log('selfcheck: systemJunk ok');
 
@@ -306,11 +313,18 @@ const swapScript = buildMacReplaceScript({
   targetApp: '/Applications/MacCleaner.app',
   stagingDir: '/tmp/upd',
   needsAdmin: false,
+  logFile: '/Users/demo/Library/Logs/MacCleaner/update.log',
 });
 assert.ok(swapScript.includes('xattr -dr com.apple.quarantine') && swapScript.includes('/usr/bin/open -n'));
+assert.ok(swapScript.includes('with administrator privileges'), 'includes elevated fallback for macOS App Management TCC');
+assert.ok(swapScript.includes('|| true'), 'post-swap cleanup is best-effort so relaunch always runs');
+assert.ok(swapScript.includes('lsregister'), 're-registers updated bundle with LaunchServices');
+assert.ok(swapScript.includes('update.log'), 'supports optional update log redirection');
+assert.ok(swapScript.includes("TARGET='/Applications/MacCleaner.app'"), 'single-quotes TARGET before logging');
 assert.throws(() => buildMacReplaceScript({ pid: -1, stagedApp: '/tmp/a.app', targetApp: '/Applications/a.app', stagingDir: '/tmp/u', needsAdmin: false }));
 assert.throws(() => buildMacReplaceScript({ pid: 10, stagedApp: '/tmp/other/a.app', targetApp: '/Applications/a.app', stagingDir: '/tmp/u', needsAdmin: false }));
 assert.throws(() => buildMacReplaceScript({ pid: 10, stagedApp: '/a.app', targetApp: '/Applications/a.app', stagingDir: '/', needsAdmin: false }));
+assert.throws(() => buildMacReplaceScript({ pid: 10, stagedApp: '/tmp/u/a.app', targetApp: '/Applications/a.app', stagingDir: '/tmp/u', needsAdmin: false, logFile: '/tmp/logs/' }), 'rejects trailing slash logFile');
 console.log('selfcheck: updateUtils ok');
 
 

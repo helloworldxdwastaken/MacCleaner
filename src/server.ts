@@ -222,9 +222,10 @@ export function startServer(opts: StartOptions): Promise<RunningServer> {
     cancelAllDuplicateJobs(); // stop background hashing
     drainSseClients(); // send 'shutdown' event, then end each stream
     server.close();
-    // Idle keep-alive sockets would otherwise hold the listener open past
-    // close() until their own timeout (Node ≥ 18.2 provides the hook).
+    // Idle and active sockets would otherwise hold the listener open past
+    // close() (e.g. a slow poll during self-update quit). Node >= 18.2 provides both.
     server.closeIdleConnections();
+    server.closeAllConnections?.();
     // Don't process.exit here — the caller (CLI or Electron) decides that.
   };
 

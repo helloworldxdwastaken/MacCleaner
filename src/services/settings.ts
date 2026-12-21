@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { AppSettings, IgnoreEntry, ScheduleConfig, IgnoreScope } from '../models/types';
+import { AppSettings, IgnoreEntry, ScheduleConfig, IgnoreScope, UiPreferences } from '../models/types';
 import { readJsonFile, withFileLock, FileLockContext } from './storage';
 import { compileIgnoreList, CompiledIgnore } from '../utils/glob';
 
@@ -15,11 +15,13 @@ const SETTINGS_FILE = 'settings.json';
 const MAX_IGNORE = 100;
 const MAX_SCHEDULES = 20;
 const SCOPES: IgnoreScope[] = ['scan', 'suggest', 'both'];
+const VALID_LANGS = new Set(['en', 'es', 'ru', 'de', 'fr']);
+const VALID_PERM_IDS = new Set(['fda', 'finder', 'system-events', 'fanhelper']);
 
 let cache: AppSettings | null = null;
 
 /** Canonical empty settings — also the withFileLock fallback for a fresh file. */
-const EMPTY_SETTINGS: AppSettings = { ignore: [], schedules: [] };
+const EMPTY_SETTINGS: AppSettings = { ignore: [], schedules: [], ui: {} };
 
 function normalizeIgnore(raw: unknown): IgnoreEntry[] {
   if (!Array.isArray(raw)) return [];
@@ -60,10 +62,44 @@ function clampOptional(v: unknown, min: number, max: number): number | undefined
   return Math.min(max, Math.max(min, n));
 }
 
+function normalizeUi(raw: unknown): UiPreferences {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const r = raw as Record<string, unknown>;
+  const out: UiPreferences = {};
+  if (typeof r.onboarded === 'boolean') out.onboarded = r.onboarded;
+  if (typeof r.fanhelperDismissed === 'boolean') out.fanhelperDismissed = r.fanhelperDismissed;
+  if (typeof r.lang === 'string' && VALID_LANGS.has(r.lang)) out.lang = r.lang;
+  if (r.perms && typeof r.perms === 'object' && !Array.isArray(r.perms)) {
+    const perms: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(r.perms as Record<string, unknown>)) {
+      if (VALID_PERM_IDS.has(k) && typeof v === 'boolean') perms[k] = v;
+    }
+    if (Object.keys(perms).length > 0) out.perms = perms;
+  }
+  return out;
+}
+
+function mergeUi(base: UiPreferences | undefined, patchRaw: unknown): UiPreferences {
+  const cur = normalizeUi(base);
+  const patch = normalizeUi(patchRaw);
+  const merged: UiPreferences = { ...cur };
+  if (patch.onboarded !== undefined) merged.onboarded = patch.onboarded;
+  if (patch.fanhelperDismissed !== undefined) merged.fanhelperDismissed = patch.fanhelperDismissed;
+  if (patch.lang !== undefined) merged.lang = patch.lang;
+  if (patch.perms !== undefined) {
+    merged.perms = { ...(cur.perms ?? {}), ...patch.perms };
+  }
+  return merged;
+}
+
 /** Normalize raw (untrusted, possibly non-conforming) on-disk JSON into AppSettings. */
 function normalizeSettings(raw: unknown): AppSettings {
   const r = (raw ?? {}) as Partial<AppSettings>;
-  return { ignore: normalizeIgnore(r.ignore), schedules: normalizeSchedules(r.schedules) };
+  return {
+    ignore: normalizeIgnore(r.ignore),
+    schedules: normalizeSchedules(r.schedules),
+    ui: normalizeUi(r.ui),
+  };
 }
 
 let writeVersion = 0;
@@ -115,12 +151,13 @@ async function persistLocked(mutate: (current: AppSettings, ctx: FileLockContext
   throw new Error('settings.json was unreadable and could not be rewritten');
 }
 
-/** Replace ignore list and/or schedules (input is re-validated here). */
-export async function updateSettings(patch: { ignore?: unknown; schedules?: unknown }): Promise<AppSettings> {
+/** Replace ignore list and/or schedules, and/or merge UI preferences. */
+export async function updateSettings(patch: { ignore?: unknown; schedules?: unknown; ui?: unknown }): Promise<AppSettings> {
   return persistLocked((current) => {
     const next: AppSettings = {
       ignore: patch.ignore !== undefined ? normalizeIgnore(patch.ignore) : current.ignore,
       schedules: patch.schedules !== undefined ? normalizeSchedules(patch.schedules) : current.schedules,
+      ui: patch.ui !== undefined ? mergeUi(current.ui, patch.ui) : current.ui ?? {},
     };
     // Preserve lastRunAt across edits that didn't intend to reset it.
     if (patch.schedules !== undefined) {
@@ -133,6 +170,15 @@ export async function updateSettings(patch: { ignore?: unknown; schedules?: unkn
     }
     return next;
   });
+}
+
+/** Merge partial UI/onboarding preferences without touching ignore/schedules. */
+export async function patchUiPreferences(patch: unknown): Promise<UiPreferences> {
+  const next = await persistLocked((current) => ({
+    ...current,
+    ui: mergeUi(current.ui, patch),
+  }));
+  return next.ui ?? {};
 }
 
 /** Internal helper for the scheduler: update one schedule's bookkeeping. */

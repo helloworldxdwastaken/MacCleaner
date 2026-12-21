@@ -81,6 +81,13 @@ exports.default = async function afterPack(context) {
   if (context.electronPlatformName !== 'darwin') return;
   const appName = context.packager.appInfo.productFilename; // "MacCleaner"
   const appPath = path.join(context.appOutDir, `${appName}.app`);
+  // When CSC_LINK is provided (CI Developer ID signing), electron-builder's
+  // signApp() runs immediately after afterPack and signs the whole bundle with
+  // the real Developer ID + hardened runtime — skip redundant ad-hoc signing.
+  if (process.env.CSC_LINK && process.env.CSC_IDENTITY_AUTO_DISCOVERY !== 'false') {
+    console.log('[afterPack] CSC_LINK present — deferring signing to electron-builder Developer ID pass');
+    return;
+  }
   // A real (Developer ID) signature survives packaging — never clobber it
   // with ad-hoc. Only unsigned or ad-hoc bundles get the treatment below.
   if (hasRealSignature(appPath)) {

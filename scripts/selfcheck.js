@@ -183,3 +183,18 @@ for (const rel of ['public/index.html', 'public/panel.html']) {
 }
 console.log('selfcheck: html inline scripts ok');
 
+// macOS update plist bool helper + entitlements plist sanity.
+const { parsePlistBool } = require('../dist/services/maintenance');
+assert.strictEqual(parsePlistBool(true, false), true);
+assert.strictEqual(parsePlistBool(false, true), false);
+assert.strictEqual(parsePlistBool(1, false), true);
+assert.strictEqual(parsePlistBool(0, true), false);
+assert.strictEqual(parsePlistBool(undefined, true), true);
+const entXml = fs.readFileSync(path.join(__dirname, '..', 'build/entitlements.mac.plist'), 'utf8');
+const ent = parsePlistXmlTopLevel(entXml);
+assert.strictEqual(ent['com.apple.security.cs.allow-jit'], true);
+assert.strictEqual(ent['com.apple.security.cs.allow-unsigned-executable-memory'], true);
+assert.strictEqual(ent['com.apple.security.automation.apple-events'], true);
+console.log('selfcheck: macOS updates & entitlements ok');
+
+

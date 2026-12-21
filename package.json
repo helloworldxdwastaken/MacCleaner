@@ -1,6 +1,6 @@
 {
   "name": "maccleaner",
-  "version": "2.4.4",
+  "version": "2.4.5",
   "description": "MacCleaner — a macOS cleaner suite (Smart Scan, Performance, Maintenance, Uninstaller, Updater, Fan Control) with a GrandPerspective-style disk treemap",
   "author": "dronx <info.dronx@gmail.com>",
   "main": "electron/main.js",
@@ -37,6 +37,7 @@
     "appId": "com.dronx.maccleaner",
     "productName": "MacCleaner",
     "afterPack": "scripts/afterPack.js",
+    "afterSign": "scripts/notarize.js",
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -60,6 +61,14 @@
       "category": "public.app-category.utilities",
       "icon": "build/icon.png",
       "darkModeSupport": true,
+      "hardenedRuntime": true,
+      "gatekeeperAssess": false,
+      "entitlements": "build/entitlements.mac.plist",
+      "entitlementsInherit": "build/entitlements.mac.plist",
+      "notarize": false,
+      "binaries": [
+        "Contents/Resources/fanhelper/maccleaner-fanhelperd"
+      ],
       "extraResources": [
         {
           "from": "native/fanhelper/build/maccleaner-fanhelperd",

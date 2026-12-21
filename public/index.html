@@ -1574,8 +1574,13 @@ input[type="text"]:focus-visible, input[type="number"]:focus-visible, select:foc
         <div id="mntLoginItems" class="mnt-scroll"></div>
       </div>
       <div class="card glass" style="margin-bottom:16px;">
+        <h2><span data-icon="refresh"></span><span>macOS automatic updates</span></h2>
+        <div class="muted" style="margin:-2px 0 10px;">Pause or resume background macOS and App Store update checks and downloads. Critical security &amp; XProtect updates stay on.</div>
+        <div id="mntMacOsUpdates"><div class="muted" data-i18n="loading">Loading…</div></div>
+      </div>
+      <div class="card glass" style="margin-bottom:16px;">
         <h2><span data-icon="settings"></span><span data-i18n="launchAgents">Background items</span></h2>
-        <div class="muted" style="margin:-2px 0 10px;" data-i18n="launchAgentsDesc">Background helpers that load automatically (LaunchAgents). Turn one off to stop it from starting.</div>
+        <div class="muted" style="margin:-2px 0 10px;" data-i18n="launchAgentsDesc">Background helpers and app updaters that load automatically (LaunchAgents &amp; third-party LaunchDaemons). Turn one off to stop it from starting.</div>
         <div id="mntLaunchAgents" class="mnt-scroll"></div>
       </div>
       <div class="card glass">
@@ -2057,7 +2062,7 @@ const STRINGS = {
     // Updater
     updUpToDate:"Everything's up to date.", updUpdate:'Update', updUpdating:'Updating…', updUpdated:'Updated', updInTerminal:'In Terminal', updApps:'Apps', updHomebrew:'Homebrew', updAvailable:'update available', updAvailablePlural:'updates available', updOnlyMac:'The Updater is available on macOS only.', updCheckFailed:'Could not check for updates', updConfirmTitle:'Update this app?', updConfirmUncertain:'This update may not be exact:', updConfirmProceed:'Update anyway', updCancel:'Cancel',
     // Maintenance / launch agents / DNS
-    launchAgents:'Background items', launchAgentsDesc:'Background helpers that load automatically (LaunchAgents). Turn one off to stop it from starting.', noLaunchAgents:'No user background items found.', finishInTerminal:'Finish in Terminal', dnsPartial:'DNS partly flushed — some caches need admin rights.',
+    launchAgents:'Background items', launchAgentsDesc:'Background helpers and app updaters that load automatically (LaunchAgents & third-party LaunchDaemons). Turn one off to stop it from starting.', noLaunchAgents:'No background items found.', finishInTerminal:'Finish in Terminal', dnsPartial:'DNS partly flushed — some caches need admin rights.',
     // Cache plan / cleaner honesty
     protectedSkipped:'protected', inUseSkipped:'in use — skipped',
     quitFirst:'Quit the app first', appRunningWarn:'is running — quit it before removing leftovers.',
@@ -2258,7 +2263,10 @@ function applyLang(lang, announce) {
     h.textContent = key && dict[key] != null ? dict[key] : h.dataset.en;
   });
   document.querySelectorAll('.lang-opt').forEach(o => o.setAttribute('aria-selected', String(o.dataset.lang === state.lang)));
-  if (announce) toast('Language: ' + (LANG_NAMES[state.lang] || state.lang));
+  if (announce) {
+    toast('Language: ' + (LANG_NAMES[state.lang] || state.lang));
+    if (typeof saveUiPrefs === 'function') saveUiPrefs({ lang: state.lang });
+  }
   if (state.privacyFdaShown) loadPrivacyFda(); // re-translate the live FDA line
   if (state.view === 'dashboard' && typeof loadDashHealth === 'function') loadDashHealth();
   // Re-render the live Smart Scan copy if it's showing.
@@ -2326,8 +2334,54 @@ const state = {
   updater: {},
   fans: { status: null, helperState: null, poll: 0, pollMs: 0, boostPct: 0,
           customPct: {}, rules: null, ok: true, boostTimer: 0, customTimers: {}, rendered: false, viewMode: null, renderSig: null },
+  ui: { onboarded: null, perms: {}, lang: null, fanhelperDismissed: null, loaded: false, dirty: new Set(), dirtyPerms: new Set() },
   lang: 'en',
 };
+
+/* Durable UI preferences — persisted to settings.json on the backend because
+   Electron starts on a random localhost port (port 0) each launch, which gives
+   Chromium a fresh origin and an empty localStorage on every launch. */
+function saveUiPrefs(patch) {
+  if (!patch || typeof patch !== 'object') return;
+  if (patch.onboarded !== undefined) { state.ui.onboarded = !!patch.onboarded; state.ui.dirty.add('onboarded'); }
+  if (patch.fanhelperDismissed !== undefined) { state.ui.fanhelperDismissed = !!patch.fanhelperDismissed; state.ui.dirty.add('fanhelperDismissed'); }
+  if (patch.lang !== undefined) { state.ui.lang = patch.lang; state.ui.dirty.add('lang'); }
+  if (patch.perms && typeof patch.perms === 'object') {
+    state.ui.perms = Object.assign({}, state.ui.perms, patch.perms);
+    for (const k of Object.keys(patch.perms)) state.ui.dirtyPerms.add(k);
+  }
+  api('/api/settings/ui', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  }).catch(() => { /* best effort */ });
+}
+const uiPrefsReady = api('/api/settings').then((s) => {
+  const ui = (s && s.ui && typeof s.ui === 'object') ? s.ui : {};
+  if (!state.ui.dirty.has('onboarded')) state.ui.onboarded = typeof ui.onboarded === 'boolean' ? ui.onboarded : null;
+  if (!state.ui.dirty.has('fanhelperDismissed')) state.ui.fanhelperDismissed = typeof ui.fanhelperDismissed === 'boolean' ? ui.fanhelperDismissed : null;
+  if (!state.ui.dirty.has('lang')) state.ui.lang = typeof ui.lang === 'string' ? ui.lang : null;
+  const diskPerms = (ui.perms && typeof ui.perms === 'object') ? ui.perms : {};
+  for (const [k, v] of Object.entries(diskPerms)) {
+    if (!state.ui.dirtyPerms.has(k) && typeof v === 'boolean') state.ui.perms[k] = v;
+  }
+  state.ui.loaded = true;
+  // Migrate any legacy browser localStorage flags ONLY when disk has no explicit value.
+  const migrate = {};
+  try {
+    if (state.ui.onboarded === null && localStorage.getItem('mc-onboarded') === '1') migrate.onboarded = true;
+    if (state.ui.fanhelperDismissed === null && localStorage.getItem('fanhelper-dismissed') === '1') migrate.fanhelperDismissed = true;
+    for (const id of ['fda', 'finder', 'system-events', 'fanhelper']) {
+      if (state.ui.perms[id] === undefined && localStorage.getItem('mc-perm-' + id) === '1') {
+        migrate.perms = migrate.perms || {};
+        migrate.perms[id] = true;
+      }
+    }
+  } catch { /* private mode */ }
+  if (Object.keys(migrate).length) saveUiPrefs(migrate);
+  if (state.ui.lang && state.ui.lang !== state.lang) applyLang(state.ui.lang, false);
+  if (state.view === 'fans' && state.fans && state.fans.status) renderFansLive(state.fans.status);
+}).catch(() => { state.ui.loaded = true; });
 
 // Theme + language read `state`, so initialize them now that it exists.
 applyTheme();
@@ -2451,8 +2505,15 @@ const PERMS = [
   { id: 'system-events', titleKey: 'obSysEvents', descKey: 'obSysEventsDesc', btnKey: 'obAllow' },
   { id: 'fanhelper', titleKey: 'obFan', descKey: 'obFanDesc', btnKey: 'installHelper' },
 ];
-const permOk = (id) => { try { return localStorage.getItem('mc-perm-' + id) === '1'; } catch { return false; } };
-const permSet = (id, on) => { try { on ? localStorage.setItem('mc-perm-' + id, '1') : localStorage.removeItem('mc-perm-' + id); } catch { /* private mode */ } };
+const permOk = (id) => {
+  if (state.ui && state.ui.perms && typeof state.ui.perms[id] === 'boolean') return state.ui.perms[id];
+  try { return localStorage.getItem('mc-perm-' + id) === '1'; } catch { return false; }
+};
+const permSet = (id, on) => {
+  const val = !!on;
+  try { val ? localStorage.setItem('mc-perm-' + id, '1') : localStorage.removeItem('mc-perm-' + id); } catch { /* private mode */ }
+  if (!state.ui || state.ui.perms[id] !== val) saveUiPrefs({ perms: { [id]: val } });
+};
 let permPoll = 0;
 function renderPermRows(host, withFda) {
   if (!host) return;
@@ -2472,6 +2533,12 @@ function renderPermRows(host, withFda) {
     row.querySelector('.btn').disabled = state === 'wait';
   };
   rows.forEach(p => paint(p.id, permOk(p.id) ? 'ok' : 'idle'));
+  if (!state.ui.loaded) {
+    uiPrefsReady.then(() => {
+      if (!host.isConnected) return;
+      rows.forEach(p => paint(p.id, permOk(p.id) ? 'ok' : 'idle'));
+    });
+  }
   const refresh = async () => {
     if (!host.isConnected || host.offsetParent === null) { clearInterval(permPoll); permPoll = 0; return; }
     if (document.hidden) return;
@@ -2508,16 +2575,25 @@ function renderPermRows(host, withFda) {
     } catch (e) { paint(id, 'idle'); toast(e.message, 'error'); }
   }));
 }
-/* First launch on macOS: show the permissions screen once. */
-function maybeOnboard() {
-  let seen = true;
-  try { seen = localStorage.getItem('mc-onboarded') === '1'; } catch { /* private mode: skip */ }
+/* First launch on macOS: show the permissions screen once (persisted on disk). */
+let onboardChecked = false;
+async function maybeOnboard() {
+  if (onboardChecked) return;
+  await uiPrefsReady;
+  if (onboardChecked) return;
+  let seen = typeof state.ui.onboarded === 'boolean' ? state.ui.onboarded : false;
+  if (state.ui.onboarded === null) {
+    try { seen = localStorage.getItem('mc-onboarded') === '1'; } catch { /* private mode */ }
+  }
   if (seen || !state.system || state.system.platform !== 'darwin') return;
+  onboardChecked = true;
   $('onboardModal').classList.add('open');
   renderPermRows($('onboardRows'), true);
 }
 $('onboardDone').addEventListener('click', () => {
+  onboardChecked = true;
   try { localStorage.setItem('mc-onboarded', '1'); } catch { /* ignore */ }
+  saveUiPrefs({ onboarded: true });
   closeModal('onboardModal');
 });
 
@@ -4655,10 +4731,12 @@ async function loadMaintenance() {
   if (state.system && state.system.platform !== 'darwin') {
     if (box) box.innerHTML = `<div class="muted">${escapeHtml(t('liMacOnly'))}</div>`;
     if ($('tuneHealth')) $('tuneHealth').innerHTML = '<div class="muted">Available on macOS only.</div>';
+    if ($('mntMacOsUpdates')) $('mntMacOsUpdates').innerHTML = '<div class="muted">Available on macOS only.</div>';
     if ($('mntLaunchAgents')) $('mntLaunchAgents').innerHTML = '<div class="muted">Available on macOS only.</div>';
     return;
   }
   loadHealth();
+  loadMacOsUpdates();
   if (!box) return;
   // Both login-item sources prompt on current macOS (System Events →
   // Automation; background items → administrator approval), so nothing is
@@ -4714,13 +4792,71 @@ async function loadClassicLoginItems() {
   }
 }
 
-/* LaunchAgents (background helpers) — a separate group with enable/disable
-   toggles. Also satisfies "show deactivated items so they can be re-enabled"
-   since disabled agents are listed with enabled:false (follow-up 6). */
+/* macOS Automatic Updates control (read-only status + admin-authorized toggle). */
+async function loadMacOsUpdates() {
+  const box = $('mntMacOsUpdates');
+  if (!box) return;
+  if (state.system && state.system.platform !== 'darwin') {
+    box.innerHTML = '<div class="muted">Available on macOS only.</div>';
+    return;
+  }
+  box.innerHTML = `<div class="muted">${escapeHtml(t('loading'))}</div>`;
+  try {
+    const s = await api('/api/maintenance/macos-updates');
+    renderMacOsUpdates(box, s);
+  } catch (e) {
+    box.innerHTML = `<div class="muted">${escapeHtml(e.message || String(e))}</div>`;
+  }
+}
+function renderMacOsUpdates(box, s) {
+  const autoOn = !!(s.automaticCheck || s.automaticDownload || s.autoInstallMacOS || s.autoInstallApps);
+  const details = [];
+  if (s.automaticCheck) details.push('background checks');
+  if (s.automaticDownload) details.push('downloads');
+  if (s.autoInstallMacOS) details.push('macOS auto-install');
+  if (s.autoInstallApps) details.push('App Store auto-install');
+  const desc = autoOn
+    ? `Active (${details.join(', ')}) — toggle off to pause macOS auto-updates (asks for admin password).`
+    : 'Paused — macOS will not check or download OS/App Store updates in the background. XProtect security updates remain on.';
+  box.innerHTML = `
+    <div class="mnt-row${autoOn ? '' : ' mnt-off'}">
+      <div class="mnt-ico">${icon('refresh', 16)}</div>
+      <div class="mnt-text"><b>Automatic OS &amp; App Store updates</b><span>${escapeHtml(desc)}</span></div>
+      <label class="switch">
+        <input type="checkbox" id="macOsUpdatesToggle" ${autoOn ? 'checked' : ''} aria-label="Automatic macOS and App Store updates">
+        <span class="track"></span>
+      </label>
+    </div>`;
+}
+$('mntMacOsUpdates')?.addEventListener('change', async (e) => {
+  const cb = e.target.closest('#macOsUpdatesToggle');
+  if (!cb) return;
+  const enabled = cb.checked;
+  cb.disabled = true;
+  try {
+    const res = await api('/api/maintenance/macos-updates', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    if (res.cancelled) {
+      cb.checked = !enabled;
+      toast('Administrator prompt cancelled.');
+    } else {
+      toast(enabled ? 'macOS automatic updates enabled.' : 'macOS automatic updates paused.');
+      if (res.status) { renderMacOsUpdates($('mntMacOsUpdates'), res.status); return; }
+    }
+  } catch (err) {
+    cb.checked = !enabled;
+    toast(err.message, 'error');
+  }
+  cb.disabled = false;
+});
+
+/* LaunchAgents & third-party LaunchDaemons (background helpers & updaters). */
 async function loadLaunchAgents() {
   const box = $('mntLaunchAgents');
   if (!box) return;
-  if (state.system && state.system.platform !== 'darwin') { box.innerHTML = `<div class="muted">${escapeHtml(t('noLaunchAgents'))}</div>`; return; }
+  if (state.system && state.system.platform !== 'darwin') { box.innerHTML = '<div class="muted">Available on macOS only.</div>'; return; }
   box.innerHTML = `<div class="muted">${escapeHtml(t('loading'))}</div>`;
   try {
     const { agents } = await api('/api/maintenance/launch-agents');
@@ -4729,12 +4865,14 @@ async function loadLaunchAgents() {
       const name = a.label || (a.path.split('/').pop() || '').replace(/\.plist$/, '');
       const letter = escapeHtml((name.trim()[0] || '?').toUpperCase());
       const sub = a.program ? a.program : a.path;
+      const isSystem = a.scope === 'system-agent' || a.scope === 'system-daemon';
+      const scopeTag = a.scope === 'system-daemon' ? 'System daemon' : a.scope === 'system-agent' ? 'System agent' : '';
       // enabled can be true/false/null (unknown) — treat null as on for the switch.
       const on = a.enabled !== false;
       return `
       <div class="mnt-row${on ? '' : ' mnt-off'}">
         <div class="mnt-ico">${letter}</div>
-        <div class="mnt-text"><b>${escapeHtml(name)}</b><span title="${escapeHtml(sub)}">${escapeHtml(sub)}</span></div>
+        <div class="mnt-text"><b>${escapeHtml(name)}${isSystem ? ` <span class="mnt-btm-badge" title="System-wide item (${escapeHtml(a.path)}) — toggling asks for your admin password">${escapeHtml(scopeTag)}</span>` : ''}</b><span title="${escapeHtml(sub)}">${escapeHtml(sub)}</span></div>
         <label class="switch">
           <input type="checkbox" class="la-toggle" ${on ? 'checked' : ''} data-path="${escapeHtml(a.path)}" data-name="${escapeHtml(name)}" aria-label="${escapeHtml(name)}">
           <span class="track"></span>
@@ -4752,12 +4890,17 @@ $('mntLaunchAgents')?.addEventListener('change', async (e) => {
   const row = cb.closest('.mnt-row');
   cb.disabled = true;
   try {
-    await api('/api/maintenance/launch-agents', {
+    const res = await api('/api/maintenance/launch-agents', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path, enabled }),
     });
-    if (row) row.classList.toggle('mnt-off', !enabled);
-    toast(`${name} ${enabled ? '✓' : '✗'}`);
+    if (res && res.cancelled) {
+      cb.checked = !enabled;
+      toast('Administrator prompt cancelled.');
+    } else {
+      if (row) row.classList.toggle('mnt-off', !enabled);
+      toast(`${name} ${enabled ? '✓' : '✗'}`);
+    }
   } catch (err) {
     cb.checked = !enabled;
     toast(err.message, 'error');
@@ -5622,6 +5765,7 @@ function fanSignature(s) {
     (s.fans || []).length,
     s.helperState === 'active-boost' ? ('banner:' + (s.boostSource || 'user')) : '',
     sensorSet,
+    state.ui.fanhelperDismissed === true ? 'dismissed' : '',
     state.lang || 'en', // labels inside the panes are translated — rebuild on language change
   ].join('|');
 }
@@ -5837,10 +5981,12 @@ function renderControl(s) {
   // poller's sig compare — no redundant rebuild 3s later.
   state.fans.renderSig = fanSignature(s);
   if (s.helperState === 'not-installed') {
-    // Ask ONCE: after the user cancels the install, remember it (per app, in
-    // localStorage) and downscale the big onboarding to a one-line chip —
-    // visiting Fans again must not re-nag for a permission they declined.
-    const dismissed = localStorage.getItem('fanhelper-dismissed') === '1';
+    // Ask ONCE: after the user declines/cancels the install, remember it in
+    // durable settings.json (and localStorage) so visiting Fans on a future
+    // launch never re-nags.
+    const dismissed = typeof state.ui.fanhelperDismissed === 'boolean'
+      ? state.ui.fanhelperDismissed
+      : (() => { try { return localStorage.getItem('fanhelper-dismissed') === '1'; } catch { return false; } })();
     if (dismissed) {
       body.innerHTML = `<div class="fan-lite">
         <span>${escapeHtml(t('sensorsNoHelper'))}</span>
@@ -5856,7 +6002,8 @@ function renderControl(s) {
         <div class="muted" style="margin-top:12px;font-size:11.5px;">${escapeHtml(t('sensorsNoHelper'))}</div>
       </div>`;
       $('installDismissBtn')?.addEventListener('click', () => {
-        localStorage.setItem('fanhelper-dismissed', '1');
+        try { localStorage.setItem('fanhelper-dismissed', '1'); } catch { /* private mode */ }
+        saveUiPrefs({ fanhelperDismissed: true });
         renderControl(state.fans.status);
       });
     }
@@ -6017,14 +6164,16 @@ async function installHelper() {
   try {
     const res = await api('/api/fans/install-helper', { method: 'POST' });
     if (res.status === 'installed') {
-      localStorage.removeItem('fanhelper-dismissed'); // installed — stop treating it as declined
+      try { localStorage.removeItem('fanhelper-dismissed'); } catch { /* private mode */ }
+      saveUiPrefs({ fanhelperDismissed: false });
       state.fans.helperState = 'installed';
       toast(t('installed'));
       fetchFanStatus();
     } else if (res.status === 'user-cancelled') {
       // Cancelled → remember it so Fans visits stop re-prompting with the
       // full onboarding; a compact chip stays available instead.
-      localStorage.setItem('fanhelper-dismissed', '1');
+      try { localStorage.setItem('fanhelper-dismissed', '1'); } catch { /* private mode */ }
+      saveUiPrefs({ fanhelperDismissed: true });
       toast(t('installCancelled'), 'success');
       renderControl(state.fans.status);
     } else {

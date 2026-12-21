@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import {
   runMaintenance, runMaintenanceInTerminal, listLoginItems, setLoginItemEnabled, getAppIconPng, systemHealth,
-  listLaunchAgents, setLaunchAgentEnabled, CommandTimeoutError,
+  listLaunchAgents, setLaunchAgentEnabled, getMacOsUpdatesStatus, setMacOsUpdatesEnabled, CommandTimeoutError,
 } from '../services/maintenance';
 import { guardQueryPath, guardBodyPath } from '../middleware/pathGuard';
 import { AppError } from '../middleware/errorHandler';
@@ -124,7 +124,7 @@ maintenanceRouter.post('/maintenance/login-items', guardBodyPath, async (req: Re
   }
 });
 
-/** GET /api/maintenance/launch-agents → { agents } (user ~/Library/LaunchAgents). */
+/** GET /api/maintenance/launch-agents → { agents } (user + system third-party agents/daemons). */
 maintenanceRouter.get('/maintenance/launch-agents', async (_req: Request, res: Response) => {
   requireMac();
   try {
@@ -134,18 +134,38 @@ maintenanceRouter.get('/maintenance/launch-agents', async (_req: Request, res: R
   }
 });
 
-/** POST /api/maintenance/launch-agents { path, enabled } → { ok } */
-maintenanceRouter.post('/maintenance/launch-agents', guardBodyPath, async (req: Request, res: Response) => {
+/**
+ * POST /api/maintenance/launch-agents { path, enabled } → { ok, cancelled? }
+ * Validated directly by setLaunchAgentEnabled against an exact 3-directory
+ * realpath allowlist (~/Library/LaunchAgents, /Library/LaunchAgents,
+ * /Library/LaunchDaemons) so global /Library blocklist stays intact elsewhere.
+ */
+maintenanceRouter.post('/maintenance/launch-agents', async (req: Request, res: Response) => {
   requireMac();
-  const { path: agentPath, enabled } = (req.body ?? {}) as { path?: string; enabled?: boolean };
-  if (!agentPath) {
+  const { path: agentPath, enabled } = (req.body ?? {}) as { path?: unknown; enabled?: boolean };
+  if (typeof agentPath !== 'string' || !agentPath) {
     throw new AppError(400, 'LAUNCH_AGENT_INVALID', 'path is required');
   }
   try {
-    await setLaunchAgentEnabled(agentPath, enabled !== false);
-    res.json({ ok: true });
+    res.json(await setLaunchAgentEnabled(agentPath, enabled !== false));
   } catch (err) {
     if (err instanceof AppError) throw err;
     throw new AppError(500, 'LAUNCH_AGENT_FAILED', err instanceof Error ? err.message : String(err));
   }
+});
+
+/** GET /api/maintenance/macos-updates → MacOsUpdatesStatus (read-only). */
+maintenanceRouter.get('/maintenance/macos-updates', async (_req: Request, res: Response) => {
+  requireMac();
+  res.json(await getMacOsUpdatesStatus());
+});
+
+/** POST /api/maintenance/macos-updates { enabled } → { ok, cancelled?, status }. */
+maintenanceRouter.post('/maintenance/macos-updates', async (req: Request, res: Response) => {
+  requireMac();
+  const { enabled } = (req.body ?? {}) as { enabled?: unknown };
+  if (typeof enabled !== 'boolean') {
+    throw new AppError(400, 'BAD_ENABLED', 'enabled must be a boolean');
+  }
+  res.json(await setMacOsUpdatesEnabled(enabled));
 });

@@ -38,11 +38,35 @@ jobs:
       - name: Typecheck, build, and run self-check
         run: npm run typecheck && npm run build && npm run check
 
-      - name: Build the installer
-        run: npm run ${{ matrix.script }} -- --publish never
+      - name: Build macOS installer
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          for v in CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [ -z "${!v:-}" ]; then
+              unset "$v"
+            fi
+          done
+          if [ -z "${CSC_LINK:-}" ]; then
+            export CSC_IDENTITY_AUTO_DISCOVERY=false
+          else
+            export CSC_IDENTITY_AUTO_DISCOVERY=true
+          fi
+          npm run dist:mac -- --publish never
         env:
-          # No paid signing certificates configured, so skip code signing.
-          # Downloaders will see a one-time "unidentified developer" prompt.
+          CSC_LINK: ${{ secrets.CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+
+      - name: Build Windows installer
+        if: matrix.os == 'windows-latest'
+        run: npm run dist:win -- --publish never
+        env:
           CSC_IDENTITY_AUTO_DISCOVERY: false
 
       - name: Upload installers to the Release

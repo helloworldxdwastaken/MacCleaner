@@ -7,7 +7,7 @@ import { withFileLock } from './storage';
 import { sanitizePath, isInside } from '../utils/pathSanitizer';
 import { readPlistObject } from '../utils/plist';
 import { AppError } from '../middleware/errorHandler';
-import { LaunchAgent } from '../models/types';
+import { LaunchAgent, LaunchAgentScope, MacOsUpdatesStatus } from '../models/types';
 
 /**
  * maintenance — small, safe, no-sudo macOS upkeep actions for the "Maintenance"
@@ -833,7 +833,27 @@ export async function setLoginItemEnabled(name: string, path: string, enabled: b
   invalidateLoginItemsCache();
 }
 
-/* ---------- User LaunchAgents (~/Library/LaunchAgents) ---------- */
+/* ---------- Background items (LaunchAgents + third-party LaunchDaemons) ---------- */
+
+const LAUNCH_LABEL_RE = /^[A-Za-z0-9._@+-]+$/;
+const PROTECTED_LAUNCH_LABEL_RE = /^(?:com\.apple\.|com\.dronx\.maccleaner\.)/i;
+const ADMIN_CANCELLED_RE = /user cancell?ed|-128/i;
+
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+async function runAsAdmin(command: string): Promise<{ cancelled: boolean; error?: string }> {
+  const script = `do shell script "${appleScriptString(command)}" with administrator privileges`;
+  try {
+    await run('/usr/bin/osascript', ['-e', script], 180_000);
+    return { cancelled: false };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (ADMIN_CANCELLED_RE.test(msg)) return { cancelled: true };
+    return { cancelled: false, error: msg.trim() || 'osascript failed' };
+  }
+}
 
 /**
  * Parse a .plist (binary or XML) into a plain object (JSON with XML1 fallback
@@ -848,136 +868,253 @@ async function readPlistJson(plistPath: string): Promise<Record<string, unknown>
   }
 }
 
+function launchDomainForScope(scope: LaunchAgentScope, uid: number): string {
+  return scope === 'system-daemon' ? 'system' : `gui/${uid}`;
+}
+
 /**
- * Whether a user LaunchAgent is currently loaded/enabled for this GUI session.
- * `launchctl print gui/<uid>/<label>` exits 0 and prints a job block when the
- * agent is bootstrapped; it exits non-zero when the label isn't loaded. We fall
- * back to the plist's own `Disabled` key when launchctl can't answer (e.g. the
- * label differs). Returns null when nothing is conclusive.
+ * Whether a LaunchAgent / LaunchDaemon is currently loaded/enabled in its
+ * launchd domain. Falls back to the plist's own `Disabled` key when launchctl
+ * can't answer.
  */
-async function launchAgentEnabled(label: string, disabledKey: boolean): Promise<boolean | null> {
-  const uid = os.userInfo().uid;
+async function launchAgentEnabled(label: string, disabledKey: boolean, domain: string): Promise<boolean | null> {
   try {
-    await run('launchctl', ['print', `gui/${uid}/${label}`], 5000);
+    await run('launchctl', ['print', `${domain}/${label}`], 5000);
     return true; // present in the domain → loaded
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    // "Could not find service" / nonzero → not loaded. Any other error is
-    // inconclusive, so defer to the plist's Disabled key.
     if (/could not find|no such|not find service|\b113\b|\b165\b/i.test(msg)) return false;
     return disabledKey ? false : null;
   }
 }
 
+function launchDirs(): Array<{ dir: string; scope: LaunchAgentScope }> {
+  return [
+    { dir: path.join(os.homedir(), 'Library', 'LaunchAgents'), scope: 'user' },
+    { dir: '/Library/LaunchAgents', scope: 'system-agent' },
+    { dir: '/Library/LaunchDaemons', scope: 'system-daemon' },
+  ];
+}
+
 /**
- * List the user's LaunchAgents from ~/Library/LaunchAgents (read-only).
- * Read-only enumeration — a later UI wave renders these; enable/disable goes
- * through setLaunchAgentEnabled. Apple/system labels are kept out (only the
- * user's own agents live in ~/Library/LaunchAgents, but we still filter
- * com.apple.* defensively). macOS only.
+ * List third-party LaunchAgents (~/Library/LaunchAgents, /Library/LaunchAgents)
+ * and LaunchDaemons (/Library/LaunchDaemons) — covering vendor auto-updaters
+ * (Google, Adobe, Microsoft, etc.). Apple system labels and MacCleaner's own
+ * fan helper are excluded. macOS only.
  */
 export async function listLaunchAgents(): Promise<LaunchAgent[]> {
   if (process.platform !== 'darwin') return [];
-  const dir = path.join(os.homedir(), 'Library', 'LaunchAgents');
-  let entries: string[];
-  try {
-    entries = await fsp.readdir(dir);
-  } catch {
-    return []; // directory absent — the user has no per-user agents
-  }
-  const plists = entries.filter((n) => n.toLowerCase().endsWith('.plist'));
+  const uid = os.userInfo().uid;
+  const dirs = launchDirs();
 
-  // Parallel: each agent costs a plutil + a launchctl spawn (was ~0.25s × N in series).
-  const built = await Promise.all(plists.map(async (file): Promise<LaunchAgent | null> => {
-    const full = path.join(dir, file);
-    const j = await readPlistJson(full);
-    const label = typeof j.Label === 'string' && j.Label.trim() ? j.Label.trim() : file.replace(/\.plist$/i, '');
-    if (/^com\.apple\./i.test(label)) return null; // Apple agents — never manage
+  const perDir = await Promise.all(
+    dirs.map(async ({ dir, scope }) => {
+      let entries: string[];
+      try {
+        entries = await fsp.readdir(dir);
+      } catch {
+        return [] as LaunchAgent[];
+      }
+      const plists = entries.filter((n) => n.toLowerCase().endsWith('.plist'));
+      const domain = launchDomainForScope(scope, uid);
+      const built = await Promise.all(
+        plists.map(async (file): Promise<LaunchAgent | null> => {
+          const stem = file.replace(/\.plist$/i, '');
+          if (PROTECTED_LAUNCH_LABEL_RE.test(stem)) return null;
+          const full = path.join(dir, file);
+          const stat = await fsp.lstat(full).catch(() => null);
+          if (!stat || stat.isSymbolicLink() || !stat.isFile()) return null;
+          const j = await readPlistJson(full);
+          const label = typeof j.Label === 'string' && j.Label.trim() ? j.Label.trim() : stem;
+          if (!label || PROTECTED_LAUNCH_LABEL_RE.test(label) || !LAUNCH_LABEL_RE.test(label)) return null;
 
-    let program: string | null = null;
-    const args = j.ProgramArguments;
-    if (Array.isArray(args) && typeof args[0] === 'string') program = args[0];
-    else if (typeof j.Program === 'string') program = j.Program;
+          let program: string | null = null;
+          const args = j.ProgramArguments;
+          if (Array.isArray(args) && typeof args[0] === 'string') program = args[0];
+          else if (typeof j.Program === 'string') program = j.Program;
 
-    const disabledKey = j.Disabled === true;
-    return {
-      label,
-      path: full,
-      program,
-      runAtLoad: j.RunAtLoad === true,
-      keepAlive: j.KeepAlive === true || (j.KeepAlive != null && typeof j.KeepAlive === 'object'),
-      enabled: await launchAgentEnabled(label, disabledKey),
-    };
-  }));
-  const agents = built.filter((a): a is LaunchAgent => a !== null);
+          const disabledKey = j.Disabled === true;
+          return {
+            label,
+            path: full,
+            program,
+            runAtLoad: j.RunAtLoad === true,
+            keepAlive: j.KeepAlive === true || (j.KeepAlive != null && typeof j.KeepAlive === 'object'),
+            enabled: await launchAgentEnabled(label, disabledKey, domain),
+            scope,
+          };
+        })
+      );
+      return built.filter((a): a is LaunchAgent => a !== null);
+    })
+  );
+
+  const agents = perDir.flat();
   agents.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }));
   return agents;
 }
 
 /**
- * Enable or disable a user LaunchAgent via launchctl bootstrap/bootout in the
- * GUI domain (gui/<uid>). Read/modify is confined to ~/Library/LaunchAgents —
- * symlinks and com.apple.* labels are refused. Disabling records a
- * `launchctl disable` override (so the agent stays off across logins) before
- * unloading it. macOS only, no sudo (user agents live in the user's own
- * domain).
+ * Enable or disable a third-party LaunchAgent or LaunchDaemon via launchctl.
+ * Strictly confined to regular .plist files directly inside the realpath-verified
+ * ~/Library/LaunchAgents, /Library/LaunchAgents, or /Library/LaunchDaemons dirs.
+ * Symlinks, Apple system items (com.apple.*), and MacCleaner's own helper are
+ * refused. System-wide items prompt for macOS administrator privileges.
  */
-export async function setLaunchAgentEnabled(agentPath: string, enabled: boolean): Promise<void> {
+export async function setLaunchAgentEnabled(
+  agentPath: string,
+  enabled: boolean
+): Promise<{ ok: boolean; cancelled?: boolean }> {
   if (process.platform !== 'darwin') throw new Error('LaunchAgents are managed on macOS only');
-  const cleanPath = sanitizePath(agentPath);
-  const dir = path.join(os.homedir(), 'Library', 'LaunchAgents');
-  // Defense in depth: only ever act on a regular plist directly inside the
-  // realpath-resolved ~/Library/LaunchAgents dir (reject symlinks).
-  if (path.dirname(cleanPath) !== dir || !cleanPath.toLowerCase().endsWith('.plist')) {
-    throw new AppError(400, 'LAUNCH_AGENT_OUTSIDE_DIR', 'Refusing to manage a LaunchAgent outside ~/Library/LaunchAgents');
+  if (
+    typeof agentPath !== 'string' ||
+    !agentPath ||
+    agentPath.length > 4096 ||
+    /[\0\r\n]/.test(agentPath) ||
+    !path.isAbsolute(agentPath)
+  ) {
+    throw new AppError(400, 'LAUNCH_AGENT_INVALID', 'A valid absolute LaunchAgent path is required');
   }
+  const cleanPath = path.resolve(agentPath);
+  if (!cleanPath.toLowerCase().endsWith('.plist')) {
+    throw new AppError(400, 'LAUNCH_AGENT_INVALID', 'LaunchAgent must be a .plist file');
+  }
+
+  const dirs = launchDirs();
+  const matched = dirs.find((d) => path.dirname(cleanPath) === d.dir);
+  if (!matched) {
+    throw new AppError(
+      400,
+      'LAUNCH_AGENT_OUTSIDE_DIR',
+      'Refusing to manage a background item outside ~/Library/LaunchAgents, /Library/LaunchAgents, or /Library/LaunchDaemons'
+    );
+  }
+
   let stat;
   try {
     stat = await fsp.lstat(cleanPath);
   } catch {
-    throw new AppError(404, 'LAUNCH_AGENT_NOT_FOUND', 'LaunchAgent not found');
+    throw new AppError(404, 'LAUNCH_AGENT_NOT_FOUND', 'Background item not found');
   }
   if (stat.isSymbolicLink() || !stat.isFile()) {
-    throw new AppError(400, 'LAUNCH_AGENT_INVALID', 'LaunchAgent must be a regular plist file, not a symlink');
+    throw new AppError(400, 'LAUNCH_AGENT_INVALID', 'Background item must be a regular plist file, not a symlink');
   }
-  const [realDir, realParent] = await Promise.all([
-    fsp.realpath(dir).catch(() => dir),
-    fsp.realpath(path.dirname(cleanPath)).catch(() => path.dirname(cleanPath)),
+  const [realDir, realFile] = await Promise.all([
+    fsp.realpath(matched.dir).catch(() => null),
+    fsp.realpath(cleanPath).catch(() => null),
   ]);
-  if (realParent !== realDir) {
-    throw new AppError(400, 'LAUNCH_AGENT_OUTSIDE_DIR', 'Refusing to manage a LaunchAgent outside ~/Library/LaunchAgents');
+  if (!realDir || !realFile || path.dirname(realFile) !== realDir) {
+    throw new AppError(400, 'LAUNCH_AGENT_OUTSIDE_DIR', 'Refusing to manage a background item outside its allowed directory');
+  }
+
+  const stem = path.basename(cleanPath).replace(/\.plist$/i, '');
+  if (PROTECTED_LAUNCH_LABEL_RE.test(stem)) {
+    throw new AppError(409, 'LAUNCH_AGENT_SYSTEM', 'Refusing to modify an Apple or MacCleaner system background item');
   }
 
   const j = await readPlistJson(cleanPath);
-  const label =
-    typeof j.Label === 'string' && j.Label.trim()
-      ? j.Label.trim()
-      : path.basename(cleanPath).replace(/\.plist$/i, '');
-  if (!label || /^com\.apple\./i.test(label) || /[/\s\0]/.test(label)) {
-    throw new AppError(409, 'LAUNCH_AGENT_SYSTEM', 'Refusing to modify an Apple or invalid system LaunchAgent');
+  const label = typeof j.Label === 'string' && j.Label.trim() ? j.Label.trim() : stem;
+  if (!label || PROTECTED_LAUNCH_LABEL_RE.test(label) || !LAUNCH_LABEL_RE.test(label)) {
+    throw new AppError(409, 'LAUNCH_AGENT_SYSTEM', 'Refusing to modify an Apple, MacCleaner, or invalid system background item');
   }
 
   const uid = os.userInfo().uid;
-  if (enabled) {
-    // `enable` clears any disabled override, then bootstrap loads it now.
-    await run('launchctl', ['enable', `gui/${uid}/${label}`], 8000).catch(() => {});
-    try {
-      await run('launchctl', ['bootstrap', `gui/${uid}`, cleanPath], 8000);
-    } catch (err) {
-      // Idempotent enable: if launchctl says it's already loaded, confirm via print.
-      const alreadyLoaded = await launchAgentEnabled(label, false);
-      if (alreadyLoaded !== true) throw err;
+  const domain = launchDomainForScope(matched.scope, uid);
+
+  if (matched.scope === 'user') {
+    if (enabled) {
+      await run('launchctl', ['enable', `${domain}/${label}`], 8000).catch(() => {});
+      try {
+        await run('launchctl', ['bootstrap', domain, cleanPath], 8000);
+      } catch (err) {
+        const alreadyLoaded = await launchAgentEnabled(label, false, domain);
+        if (alreadyLoaded !== true) throw err;
+      }
+    } else {
+      await run('launchctl', ['disable', `${domain}/${label}`], 8000).catch(() => {});
+      try {
+        await run('launchctl', ['bootout', domain, cleanPath], 8000);
+      } catch (err) {
+        const stillLoaded = await launchAgentEnabled(label, true, domain);
+        if (stillLoaded === true) throw err;
+      }
     }
-  } else {
-    // Record the disable BEFORE booting out so it persists across logins.
-    await run('launchctl', ['disable', `gui/${uid}/${label}`], 8000).catch(() => {});
-    try {
-      await run('launchctl', ['bootout', `gui/${uid}`, cleanPath], 8000);
-    } catch (err) {
-      // Idempotent disable: already-unloaded agents (e.g. RunAtLoad: false)
-      // return errno 3 / "Could not find specified service" from bootout.
-      const stillLoaded = await launchAgentEnabled(label, true);
-      if (stillLoaded === true) throw err;
-    }
+    return { ok: true };
   }
+
+  // System-wide agent/daemon (/Library/LaunchAgents or /Library/LaunchDaemons)
+  // requires administrator privileges via native macOS authorization dialog.
+  // Require enable/disable to succeed, tolerate only idempotent bootstrap/bootout
+  // errors, and verify post-toggle state so real failures never report ok:true.
+  const target = `${domain}/${label}`;
+  const qTarget = shellQuote(target);
+  const qDomain = shellQuote(domain);
+  const qPath = shellQuote(cleanPath);
+  const cmd = enabled
+    ? `/bin/launchctl enable ${qTarget} && (/bin/launchctl bootstrap ${qDomain} ${qPath} || /bin/launchctl print ${qTarget} >/dev/null 2>&1)`
+    : `/bin/launchctl disable ${qTarget} && (/bin/launchctl bootout ${qDomain} ${qPath} || ! /bin/launchctl print ${qTarget} >/dev/null 2>&1)`;
+  const res = await runAsAdmin(cmd);
+  if (res.cancelled) return { ok: false, cancelled: true };
+  if (res.error) throw new AppError(500, 'LAUNCH_AGENT_FAILED', res.error);
+  const after = await launchAgentEnabled(label, !enabled, domain);
+  if (enabled && after === false) {
+    throw new AppError(500, 'LAUNCH_AGENT_FAILED', `Could not start ${label} in ${domain}`);
+  }
+  if (!enabled && after === true) {
+    throw new AppError(500, 'LAUNCH_AGENT_FAILED', `${label} is still running (may be managed by macOS System Settings)`);
+  }
+  return { ok: true };
+}
+
+/* ---------- macOS Automatic Updates control ---------- */
+
+const SW_UPDATE_PLIST = '/Library/Preferences/com.apple.SoftwareUpdate.plist';
+const COMMERCE_PLIST = '/Library/Preferences/com.apple.commerce.plist';
+
+/** Interpret a plist boolean (native bool or legacy 0/1 integer) with fallback. */
+export function parsePlistBool(value: unknown, fallback: boolean): boolean {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') return value !== 0;
+  return fallback;
+}
+
+/** Read current macOS Software Update automation preferences (read-only, no sudo). */
+export async function getMacOsUpdatesStatus(): Promise<MacOsUpdatesStatus> {
+  if (process.platform !== 'darwin') {
+    throw new AppError(409, 'NOT_MACOS', 'macOS update settings are only available on macOS');
+  }
+  const [sw, commerce] = await Promise.all([readPlistJson(SW_UPDATE_PLIST), readPlistJson(COMMERCE_PLIST)]);
+  return {
+    automaticCheck: parsePlistBool(sw.AutomaticCheckEnabled, true),
+    automaticDownload: parsePlistBool(sw.AutomaticDownload, true),
+    autoInstallMacOS: parsePlistBool(sw.AutomaticallyInstallMacOSUpdates, false),
+    autoInstallApps: parsePlistBool(commerce.AutoUpdate, false),
+    securityUpdates:
+      parsePlistBool(sw.CriticalUpdateInstall, true) && parsePlistBool(sw.ConfigDataInstall, true),
+  };
+}
+
+/**
+ * Enable or pause macOS automatic OS & App Store updates via an administrator
+ * prompt. Deliberately leaves XProtect / critical security data updates
+ * (`CriticalUpdateInstall`, `ConfigDataInstall`) untouched.
+ */
+export async function setMacOsUpdatesEnabled(
+  enabled: boolean
+): Promise<{ ok: boolean; cancelled?: boolean; status: MacOsUpdatesStatus }> {
+  if (process.platform !== 'darwin') {
+    throw new AppError(409, 'NOT_MACOS', 'macOS update settings are only available on macOS');
+  }
+  const flag = enabled ? 'TRUE' : 'FALSE';
+  const cmd = [
+    `/usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool ${flag}`,
+    `/usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool ${flag}`,
+    `/usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool ${flag}`,
+    `/usr/bin/defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool ${flag}`,
+  ].join(' && ');
+  const res = await runAsAdmin(cmd);
+  const status = await getMacOsUpdatesStatus();
+  if (res.cancelled) return { ok: false, cancelled: true, status };
+  if (res.error) throw new AppError(500, 'MACOS_UPDATES_FAILED', res.error);
+  return { ok: true, status };
 }

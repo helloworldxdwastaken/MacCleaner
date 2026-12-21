@@ -278,9 +278,18 @@ export interface ScheduleConfig {
   lastRunAt?: number;
 }
 
+/** UI & onboarding state persisted on disk so desktop launches on random localhost ports never reset it. */
+export interface UiPreferences {
+  onboarded?: boolean;
+  perms?: Record<string, boolean>;
+  lang?: string;
+  fanhelperDismissed?: boolean;
+}
+
 export interface AppSettings {
   ignore: IgnoreEntry[];
   schedules: ScheduleConfig[];
+  ui?: UiPreferences;
 }
 
 /** Emitted when a scheduled scan crosses its growth threshold. */
@@ -327,10 +336,12 @@ export interface MacCleanCategoryResult {
 
 /* ---------- Applications: Uninstaller + Updater ---------- */
 
+export type LaunchAgentScope = 'user' | 'system-agent' | 'system-daemon';
+
 /**
- * One user LaunchAgent (~/Library/LaunchAgents/*.plist). These are the modern
- * per-user background items (the surface macOS 13+ "Login Items & Extensions"
- * and CleanMyMac show) that the legacy System Events login-items list misses.
+ * One third-party LaunchAgent or LaunchDaemon (*.plist in ~/Library/LaunchAgents,
+ * /Library/LaunchAgents, or /Library/LaunchDaemons). Apple system items and
+ * MacCleaner's own fan helper are excluded.
  */
 export interface LaunchAgent {
   /** The plist's Label (or the filename stem if it has none). */
@@ -339,16 +350,31 @@ export interface LaunchAgent {
   path: string;
   /** First entry of ProgramArguments, or the Program key — what it launches. */
   program: string | null;
-  /** RunAtLoad key (launches at login). */
+  /** RunAtLoad key (launches at login/boot). */
   runAtLoad: boolean;
   /** KeepAlive key (relaunched if it exits). */
   keepAlive: boolean;
   /**
-   * Whether the agent is currently loaded/enabled for the user session, from
-   * `launchctl print gui/<uid>/<label>` (falls back to the plist's Disabled key
-   * when launchctl can't be queried). null = couldn't determine.
+   * Whether the item is currently loaded/enabled (`launchctl print`), falling
+   * back to the plist's Disabled key when launchctl can't answer.
    */
   enabled: boolean | null;
+  /** Where the plist lives — system scopes require an administrator prompt to toggle. */
+  scope?: LaunchAgentScope;
+}
+
+/** macOS Software Update background-automation preferences. */
+export interface MacOsUpdatesStatus {
+  /** AutomaticCheckEnabled — checks for OS/app updates in the background. */
+  automaticCheck: boolean;
+  /** AutomaticDownload — downloads newly available macOS updates automatically. */
+  automaticDownload: boolean;
+  /** AutomaticallyInstallMacOSUpdates — installs macOS updates automatically. */
+  autoInstallMacOS: boolean;
+  /** com.apple.commerce AutoUpdate — installs Mac App Store updates automatically. */
+  autoInstallApps: boolean;
+  /** CriticalUpdateInstall / ConfigDataInstall (XProtect & security data; kept intact). */
+  securityUpdates: boolean;
 }
 
 /** One installed macOS application (top-level *.app in /Applications or ~/Applications). */

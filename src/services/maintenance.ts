@@ -4,7 +4,8 @@ import os from 'os';
 import path from 'path';
 import crypto from 'crypto';
 import { withFileLock } from './storage';
-import { sanitizePath } from '../utils/pathSanitizer';
+import { sanitizePath, isInside } from '../utils/pathSanitizer';
+import { readPlistObject } from '../utils/plist';
 import { AppError } from '../middleware/errorHandler';
 import { LaunchAgent } from '../models/types';
 
@@ -138,7 +139,7 @@ export async function runMaintenanceInTerminal(action: string): Promise<void> {
     'flush-dns': 'sudo killall -HUP mDNSResponder; sudo dscacheutil -flushcache; echo "DNS cache flushed."',
     'purge-memory': 'sudo purge; echo "Cached memory released."',
   };
-  const cmd = COMMANDS[action];
+  const cmd = Object.prototype.hasOwnProperty.call(COMMANDS, action) ? COMMANDS[action] : undefined;
   if (!cmd) throw new Error(`No Terminal action for "${action}"`);
   const esc = cmd.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   try {
@@ -319,25 +320,37 @@ export interface LoginItem {
 /** Render a macOS .app bundle's icon as a small PNG buffer (for the UI). */
 export async function getAppIconPng(appPath: string): Promise<Buffer> {
   if (process.platform !== 'darwin') throw new Error('macOS only');
-  if (!appPath.endsWith('.app')) throw new Error('Not an app bundle');
+  if (!appPath.toLowerCase().endsWith('.app')) throw new Error('Not an app bundle');
 
+  const realAppPath = await fsp.realpath(appPath).catch(() => null);
   const resDir = path.join(appPath, 'Contents', 'Resources');
+  const realResDir = await fsp.realpath(resDir).catch(() => null);
+  if (!realAppPath || !realResDir || !isInside(realAppPath, realResDir)) throw new Error('No icon');
   let icns = '';
   // Prefer the icon named in Info.plist, else the first .icns in Resources.
   try {
     const named = (await run('defaults', ['read', path.join(appPath, 'Contents', 'Info'), 'CFBundleIconFile'])).trim();
     if (named) {
-      const candidate = path.join(resDir, named.endsWith('.icns') ? named : `${named}.icns`);
-      if (await pathExists(candidate)) icns = candidate;
+      const candidate = path.resolve(resDir, named.endsWith('.icns') ? named : `${named}.icns`);
+      if (isInside(resDir, candidate) && (await pathExists(candidate))) {
+        const realCandidate = await fsp.realpath(candidate).catch(() => null);
+        if (realCandidate && isInside(realResDir, realCandidate)) icns = realCandidate;
+      }
     }
   } catch {
     /* no explicit icon name */
   }
   if (!icns) {
     const entries = await fsp.readdir(resDir).catch(() => [] as string[]);
-    const found = entries.find((e) => e.toLowerCase().endsWith('.icns'));
-    if (!found) throw new Error('No icon');
-    icns = path.join(resDir, found);
+    for (const entry of entries) {
+      if (!entry.toLowerCase().endsWith('.icns')) continue;
+      const realCandidate = await fsp.realpath(path.join(resDir, entry)).catch(() => null);
+      if (realCandidate && isInside(realResDir, realCandidate)) {
+        icns = realCandidate;
+        break;
+      }
+    }
+    if (!icns) throw new Error('No icon');
   }
 
   const out = path.join(os.tmpdir(), `tm-icon-${crypto.randomUUID()}.png`);
@@ -431,9 +444,11 @@ export interface LoginItemsResult {
 
 const LOGIN_ITEMS_TTL_MS = 60_000;
 let loginItemsCache: { at: number; classic: boolean; items: LoginItem[]; classicError: string | null } | null = null;
+let loginItemsCacheGen = 0;
 
 /** Drop the cached list (called after any enable/disable change). */
 export function invalidateLoginItemsCache(): void {
+  loginItemsCacheGen++;
   loginItemsCache = null;
 }
 
@@ -461,6 +476,7 @@ export async function listLoginItems(opts: { includeClassic?: boolean } = {}): P
   ) {
     return { items: loginItemsCache.items, classicError: loginItemsCache.classicError };
   }
+  const gen = loginItemsCacheGen;
 
   const items: LoginItem[] = [];
   const activePaths = new Set<string>();
@@ -525,7 +541,7 @@ export async function listLoginItems(opts: { includeClassic?: boolean } = {}): P
   }
 
   items.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-  if (classicError === null) {
+  if (classicError === null && gen === loginItemsCacheGen) {
     loginItemsCache = { at: Date.now(), classic: includeClassic, items, classicError };
   }
   return { items, classicError };
@@ -698,7 +714,7 @@ async function backgroundItems(): Promise<{ items: LoginItem[]; error: string | 
 
   for (const r of parseBtmDump(out)) {
     if (!r.name) continue;
-    if (/apple/i.test(r.developer) || /^com\.apple\./i.test(r.identifier)) continue;
+    if (/^apple(\s+inc\.?)?$/i.test(r.developer.trim()) || /^com\.apple\./i.test(r.identifier)) continue;
     // Records without a payload URL/executable are containers — skip them.
     const p = btmRecordPath(r);
     if (!p) continue;
@@ -752,7 +768,7 @@ export async function setLoginItemEnabled(name: string, path: string, enabled: b
   }
   // Only classic .app login items are toggleable through System Events.
   // Background (BTM) items point at executables/plists and are owned by macOS.
-  if (!cleanPath.endsWith('.app')) {
+  if (!cleanPath.toLowerCase().endsWith('.app')) {
     throw new AppError(
       409,
       'LOGIN_ITEM_BTM',
@@ -761,11 +777,13 @@ export async function setLoginItemEnabled(name: string, path: string, enabled: b
   }
 
   if (enabled) {
+    const esc = appleScriptString(cleanPath);
     await run('osascript', [
-      '-e',
-      `tell application "System Events" to make new login item at end with properties {path:"${appleScriptString(
-        cleanPath
-      )}", hidden:false}`,
+      '-e', 'tell application "System Events"',
+      '-e', `if (count of (every login item whose path is "${esc}")) is 0 then`,
+      '-e', `make new login item at end with properties {path:"${esc}", hidden:false}`,
+      '-e', 'end if',
+      '-e', 'end tell',
     ], SYSTEM_EVENTS_TIMEOUT_MS);
     // Re-enabled → forget the remembered entry (one locked cycle).
     await mutateDisabled((disabled) => disabled.filter((d) => d.path !== cleanPath));
@@ -818,14 +836,13 @@ export async function setLoginItemEnabled(name: string, path: string, enabled: b
 /* ---------- User LaunchAgents (~/Library/LaunchAgents) ---------- */
 
 /**
- * Parse a .plist (binary or XML) into a plain object via plutil→json. Returns
- * {} on any failure so a single unreadable agent can't sink the listing.
+ * Parse a .plist (binary or XML) into a plain object (JSON with XML1 fallback
+ * for plists containing <data>/<date>). Returns {} on any failure so a single
+ * unreadable agent can't sink the listing.
  */
 async function readPlistJson(plistPath: string): Promise<Record<string, unknown>> {
   try {
-    const out = await run('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath], 5000);
-    const j = JSON.parse(out);
-    return j && typeof j === 'object' ? (j as Record<string, unknown>) : {};
+    return await readPlistObject(plistPath, 5000);
   } catch {
     return {};
   }
@@ -900,37 +917,67 @@ export async function listLaunchAgents(): Promise<LaunchAgent[]> {
 /**
  * Enable or disable a user LaunchAgent via launchctl bootstrap/bootout in the
  * GUI domain (gui/<uid>). Read/modify is confined to ~/Library/LaunchAgents —
- * the caller passes a path already pinned there. Disabling records a
+ * symlinks and com.apple.* labels are refused. Disabling records a
  * `launchctl disable` override (so the agent stays off across logins) before
  * unloading it. macOS only, no sudo (user agents live in the user's own
  * domain).
  */
 export async function setLaunchAgentEnabled(agentPath: string, enabled: boolean): Promise<void> {
   if (process.platform !== 'darwin') throw new Error('LaunchAgents are managed on macOS only');
+  const cleanPath = sanitizePath(agentPath);
   const dir = path.join(os.homedir(), 'Library', 'LaunchAgents');
-  // Defense in depth: only ever act on a plist directly inside the user's
-  // LaunchAgents dir (the route also validates this).
-  if (path.dirname(agentPath) !== dir || !agentPath.toLowerCase().endsWith('.plist')) {
-    throw new Error('Refusing to manage a LaunchAgent outside ~/Library/LaunchAgents');
+  // Defense in depth: only ever act on a regular plist directly inside the
+  // realpath-resolved ~/Library/LaunchAgents dir (reject symlinks).
+  if (path.dirname(cleanPath) !== dir || !cleanPath.toLowerCase().endsWith('.plist')) {
+    throw new AppError(400, 'LAUNCH_AGENT_OUTSIDE_DIR', 'Refusing to manage a LaunchAgent outside ~/Library/LaunchAgents');
   }
-  if (!(await pathExists(agentPath))) throw new Error('LaunchAgent not found');
+  let stat;
+  try {
+    stat = await fsp.lstat(cleanPath);
+  } catch {
+    throw new AppError(404, 'LAUNCH_AGENT_NOT_FOUND', 'LaunchAgent not found');
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new AppError(400, 'LAUNCH_AGENT_INVALID', 'LaunchAgent must be a regular plist file, not a symlink');
+  }
+  const [realDir, realParent] = await Promise.all([
+    fsp.realpath(dir).catch(() => dir),
+    fsp.realpath(path.dirname(cleanPath)).catch(() => path.dirname(cleanPath)),
+  ]);
+  if (realParent !== realDir) {
+    throw new AppError(400, 'LAUNCH_AGENT_OUTSIDE_DIR', 'Refusing to manage a LaunchAgent outside ~/Library/LaunchAgents');
+  }
+
+  const j = await readPlistJson(cleanPath);
+  const label =
+    typeof j.Label === 'string' && j.Label.trim()
+      ? j.Label.trim()
+      : path.basename(cleanPath).replace(/\.plist$/i, '');
+  if (!label || /^com\.apple\./i.test(label) || /[/\s\0]/.test(label)) {
+    throw new AppError(409, 'LAUNCH_AGENT_SYSTEM', 'Refusing to modify an Apple or invalid system LaunchAgent');
+  }
+
   const uid = os.userInfo().uid;
   if (enabled) {
     // `enable` clears any disabled override, then bootstrap loads it now.
-    const j = await readPlistJson(agentPath);
-    const label = typeof j.Label === 'string' && j.Label.trim() ? j.Label.trim() : path.basename(agentPath, '.plist');
     await run('launchctl', ['enable', `gui/${uid}/${label}`], 8000).catch(() => {});
-    await run('launchctl', ['bootstrap', `gui/${uid}`, agentPath], 8000);
+    try {
+      await run('launchctl', ['bootstrap', `gui/${uid}`, cleanPath], 8000);
+    } catch (err) {
+      // Idempotent enable: if launchctl says it's already loaded, confirm via print.
+      const alreadyLoaded = await launchAgentEnabled(label, false);
+      if (alreadyLoaded !== true) throw err;
+    }
   } else {
-    // Read the Label the same way the enable branch does, then record the
-    // disable BEFORE booting out: `bootout` only unloads the agent for the
-    // current session, while `launchctl disable` writes the override that
-    // keeps it off across logouts/reboots. After bootout the label is gone
-    // from the domain, so the order matters. A failed disable step (e.g.
-    // already-disabled) must not block the unload.
-    const j = await readPlistJson(agentPath);
-    const label = typeof j.Label === 'string' && j.Label.trim() ? j.Label.trim() : path.basename(agentPath, '.plist');
+    // Record the disable BEFORE booting out so it persists across logins.
     await run('launchctl', ['disable', `gui/${uid}/${label}`], 8000).catch(() => {});
-    await run('launchctl', ['bootout', `gui/${uid}`, agentPath], 8000);
+    try {
+      await run('launchctl', ['bootout', `gui/${uid}`, cleanPath], 8000);
+    } catch (err) {
+      // Idempotent disable: already-unloaded agents (e.g. RunAtLoad: false)
+      // return errno 3 / "Could not find specified service" from bootout.
+      const stillLoaded = await launchAgentEnabled(label, true);
+      if (stillLoaded === true) throw err;
+    }
   }
 }

@@ -1,11 +1,12 @@
 import { Router, Request, Response } from 'express';
+import { promises as fsp } from 'fs';
 import path from 'path';
 import { listInstalledApps, findLeftovers, appRoots } from '../services/apps';
 import {
   brewAvailable, masAvailable, upgradeMas, openApp, appUpdates, upgradeCaskAdopt, upgradeCaskInTerminal,
 } from '../services/updater';
-import { guardQueryPath } from '../middleware/pathGuard';
-import { isInside } from '../utils/pathSanitizer';
+import { guardBodyPath, guardQueryPath } from '../middleware/pathGuard';
+import { sanitizePath } from '../utils/pathSanitizer';
 import { AppError } from '../middleware/errorHandler';
 
 /**
@@ -119,16 +120,21 @@ appRouter.post('/updater/mas-upgrade', async (req: Request, res: Response) => {
 });
 
 /** POST /api/updater/open { path } — launch a .app so it runs its own updater. */
-appRouter.post('/updater/open', async (req: Request, res: Response) => {
+appRouter.post('/updater/open', guardBodyPath, async (req: Request, res: Response) => {
   requireMac();
-  const raw = (req.body as { path?: unknown } | undefined)?.path;
-  if (typeof raw !== 'string' || !raw.endsWith('.app')) {
+  const raw = (req.body as { path: string }).path;
+  if (!raw.toLowerCase().endsWith('.app')) {
     throw new AppError(400, 'INVALID_PATH', 'Path must be an app bundle');
   }
-  const inAppsDir = appRoots().some((root) => isInside(root, raw));
-  if (!inAppsDir) {
-    throw new AppError(403, 'OUTSIDE_APPS', 'Only apps in /Applications can be opened here');
+  const real = sanitizePath(await fsp.realpath(raw));
+  const realRoots = await Promise.all(
+    appRoots().map((r) => fsp.realpath(r).catch(() => r))
+  );
+  const isTopLevelApp =
+    real.toLowerCase().endsWith('.app') && realRoots.includes(path.dirname(real));
+  if (!isTopLevelApp) {
+    throw new AppError(403, 'OUTSIDE_APPS', 'Only top-level apps in /Applications or ~/Applications can be opened here');
   }
-  await openApp(raw);
+  await openApp(real);
   res.json({ opened: true });
 });

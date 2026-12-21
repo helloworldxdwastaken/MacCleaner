@@ -26,19 +26,14 @@ export function generateToken(): string {
   return crypto.randomBytes(24).toString('base64url');
 }
 
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$|^::1$/i;
 
 /** Reject requests with a missing or non-loopback Host header (DNS-rebinding
  *  defense). HTTP/1.1 requires Host and every real client here (browser,
  *  Electron net) sends one — an absent Host is treated as hostile. */
 export function hostGuard(req: Request, res: Response, next: NextFunction): void {
-  const raw = req.headers.host ?? '';
-  // Bracketed IPv6 ("[::1]:4280") keeps its brackets; everything else splits
-  // at the first colon to drop the port.
-  const host = raw.startsWith('[')
-    ? raw.slice(0, raw.indexOf(']') + 1).toLowerCase()
-    : raw.split(':')[0].toLowerCase();
-  if (!host || !LOOPBACK_HOSTS.has(host)) {
+  const raw = (req.headers.host ?? '').trim();
+  if (!raw || !LOOPBACK_HOST_RE.test(raw)) {
     res.status(403).json({ error: 'Forbidden host', code: 'HOST_REJECTED' });
     return;
   }

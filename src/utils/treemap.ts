@@ -205,5 +205,5 @@ export function findNodeByPath(root: FileNode, targetPath: string): FileNode | n
 }
 
 function sep(p: string): string {
-  return p.includes('\\') ? '\\' : '/';
+  return /^[a-zA-Z]:\\|^\\\\/.test(p) ? '\\' : '/';
 }

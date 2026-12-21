@@ -126,7 +126,8 @@ struct SMCValue {
             let raw = bytes[0..<4].reversedIfNeeded()
             let bits = UInt32(raw[0]) | (UInt32(raw[1]) << 8)
                 | (UInt32(raw[2]) << 16) | (UInt32(raw[3]) << 24)
-            return Double(Float(bitPattern: bits))
+            let f = Float(bitPattern: bits)
+            return f.isFinite ? Double(f) : 0
         case "fpe2":
             guard bytes.count >= 2 else { return 0 }
             // fixed point: (b0 << 6) | (b1 >> 2)

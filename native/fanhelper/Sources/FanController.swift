@@ -86,7 +86,9 @@ final class FanController {
     // MARK: Fan enumeration
 
     func fanCount() -> Int {
-        if let v = smc.readDouble("FNum") { return Int(v) }
+        if let v = smc.readDouble("FNum"), v.isFinite {
+            return Int(max(0.0, min(10.0, v)))
+        }
         return 0
     }
 
@@ -178,6 +180,9 @@ final class FanController {
                 // A half-applied boost (mode forced, stale target — possibly
                 // 0 rpm) must never be left behind: hand the fan back first.
                 restoreAuto(fan: i)
+                if !anyManual() && smc.exists("Ftst") {
+                    _ = try? smc.writeUInt8("Ftst", 0)
+                }
                 throw error
             }
         }

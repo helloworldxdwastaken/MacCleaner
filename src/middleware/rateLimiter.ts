@@ -43,7 +43,7 @@ export function rateLimiter(req: Request, res: Response, next: NextFunction): vo
     bucket = { tokens: CAPACITY, lastRefill: now };
     buckets.set(ip, bucket);
   } else {
-    const elapsedSec = (now - bucket.lastRefill) / 1000;
+    const elapsedSec = Math.max(0, (now - bucket.lastRefill) / 1000);
     bucket.tokens = Math.min(CAPACITY, bucket.tokens + elapsedSec * REFILL_PER_SEC);
     bucket.lastRefill = now;
   }

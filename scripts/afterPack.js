@@ -48,7 +48,11 @@ function hasRealSignature(appPath) {
   const probe = spawnSync('codesign', ['-dv', appPath], { encoding: 'utf8' });
   if (probe.status !== 0) return false;
   const report = `${probe.stdout || ''}${probe.stderr || ''}`;
-  return !/Signature=adhoc/.test(report) && /TeamIdentifier=\S+/.test(report);
+  return (
+    !/Signature=adhoc/.test(report) &&
+    !/TeamIdentifier=not set\b/.test(report) &&
+    /TeamIdentifier=\S+/.test(report)
+  );
 }
 
 function signInsideOut(appPath) {
@@ -65,6 +69,10 @@ function signInsideOut(appPath) {
       }
       sign(full); // framework bundle or loose .dylib
     }
+  }
+  const helperBin = path.join(appPath, 'Contents', 'Resources', 'fanhelper', 'maccleaner-fanhelperd');
+  if (fs.existsSync(helperBin)) {
+    sign(helperBin);
   }
   sign(appPath); // outer bundle last, so its seal covers everything within
 }

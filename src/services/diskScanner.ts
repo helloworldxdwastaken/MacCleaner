@@ -5,7 +5,8 @@ import { FileNode, ScanResult, LargeFolder, EmptyFoldersResult, CompareEntry } f
 import { saveSnapshot } from './snapshots';
 import { getIgnoreMatchers } from './settings';
 import { CompiledIgnore, matchesAny } from '../utils/glob';
-import { PathRejectedError, sanitizePath } from '../utils/pathSanitizer';
+import { PathRejectedError, isBlocked, sanitizePath } from '../utils/pathSanitizer';
+import { AppError } from '../middleware/errorHandler';
 
 /**
  * DiskScanner — asynchronous recursive directory walker.
@@ -27,6 +28,7 @@ const YIELD_EVERY = 2000;
 
 const SCAN_TTL_MS = 30 * 60 * 1000; // 30 minutes
 const EVICT_INTERVAL_MS = 60 * 1000;
+const MAX_CONCURRENT_SCANS = 8;
 
 /** In-memory store of all scans, auto-evicted after 30 minutes. */
 const scans = new Map<string, ScanResult>();
@@ -60,7 +62,7 @@ function ensureEvictor(): void {
       // reclaim memory from finished scans; a stuck running scan is stopped
       // explicitly via DELETE /api/scan/:id or shutdown instead.
       if (scan.status === 'running') continue;
-      if (now - scan.createdAt > SCAN_TTL_MS) {
+      if (now - (scan.finishedAt ?? scan.createdAt) > SCAN_TTL_MS) {
         scans.delete(id);
         // Notify scan-scoped background work (duplicate hashing) before the
         // id is forgotten; a throwing hook must never break the evictor.
@@ -127,6 +129,14 @@ export interface StartScanOptions {
 export async function startScan(rootPath: string, opts?: StartScanOptions): Promise<ScanResult> {
   ensureEvictor();
 
+  let runningCount = 0;
+  for (const s of scans.values()) {
+    if (s.status === 'running') runningCount++;
+  }
+  if (runningCount >= MAX_CONCURRENT_SCANS) {
+    throw new AppError(429, 'SCAN_LIMIT', 'Too many scans running concurrently — wait for one to finish');
+  }
+
   assertScanRootAllowed(rootPath);
 
   // Resolve symlinks in the root itself: the registered root grants deletion
@@ -174,7 +184,8 @@ function makeNode(
   isDir: boolean,
   size: number,
   mtimeMs: number,
-  ino?: number
+  ino?: number,
+  dev?: number
 ): FileNode {
   const node: FileNode = {
     name,
@@ -184,9 +195,13 @@ function makeNode(
     modifiedAt: Math.round(mtimeMs),
     isHidden: name.startsWith('.'),
   };
-  // Inode identity (when the platform's lstat provides one) lets consumers
-  // like the duplicate finder tell hardlinks apart from content copies.
-  if (ino !== undefined) node.ino = ino;
+  // Inode + device identity (when lstat provides a positive inode; FAT/exFAT
+  // and some virtual mounts report ino=0 for every file) lets consumers like
+  // the duplicate finder tell hardlinks apart from distinct copies.
+  if (typeof ino === 'number' && ino > 0) {
+    node.ino = ino;
+    if (typeof dev === 'number') node.dev = dev;
+  }
   if (isDir) {
     node.children = [];
   } else {
@@ -209,7 +224,8 @@ async function walk(
     rootIsDir,
     rootStat.size,
     rootStat.mtimeMs,
-    rootStat.ino
+    rootStat.ino,
+    rootStat.dev
   );
   scan.scanned = 1;
   if (rootIsDir) scan.dirCount = 1;
@@ -312,12 +328,17 @@ async function processDirectory(
   scan.currentPath = dirNode.path;
   const children = dirNode.children!;
 
-  // Honor the user's "don't scan" list before paying for any lstat calls.
-  if (ignore.length > 0) {
-    const before = entries.length;
-    entries = entries.filter((ent) => !matchesAny(ignore, path.join(dirNode.path, ent.name), ent.name));
-    if (entries.length < before) dirNode.truncated = true; // hidden children ≠ empty
-  }
+  // Never walk into blocklisted system or credential directories (e.g. ~/.ssh,
+  // ~/.gnupg, ~/.aws, ~/Library/Keychains) even when scanning `~`, and honor
+  // the user's "don't scan" list before paying for any lstat calls.
+  const before = entries.length;
+  entries = entries.filter((ent) => {
+    const fullPath = path.join(dirNode.path, ent.name);
+    if (isBlocked(fullPath)) return false;
+    if (ignore.length > 0 && matchesAny(ignore, fullPath, ent.name)) return false;
+    return true;
+  });
+  if (entries.length < before) dirNode.truncated = true; // hidden/blocked children ≠ empty
 
   for (let i = 0; i < entries.length; i += STAT_BATCH) {
     if (scan.cancelled) return;
@@ -326,15 +347,14 @@ async function processDirectory(
     const settled = await Promise.allSettled(
       batch.map(async (ent) => {
         const fullPath = path.join(dirNode.path, ent.name);
-
-        if (ent.isDirectory() && !ent.isSymbolicLink()) {
-          const stat = await fsp.lstat(fullPath);
-          return makeNode(fullPath, ent.name, true, 0, stat.mtimeMs, stat.ino);
-        }
-        // Files, symlinks (not followed — lstat reports the link itself),
-        // sockets, fifos: record as a leaf with whatever size lstat reports.
+        // Always lstat first and decide directory-ness from lstat: avoids both
+        // DT_UNKNOWN mis-classification on NFS/FUSE/overlayfs and symlink-swap
+        // TOCTOU (lstat always reports isDirectory() === false for symlinks).
         const stat = await fsp.lstat(fullPath);
-        return makeNode(fullPath, ent.name, false, stat.size, stat.mtimeMs, stat.ino);
+        if (stat.isDirectory()) {
+          return makeNode(fullPath, ent.name, true, 0, stat.mtimeMs, stat.ino, stat.dev);
+        }
+        return makeNode(fullPath, ent.name, false, stat.size, stat.mtimeMs, stat.ino, stat.dev);
       })
     );
 
@@ -414,7 +434,7 @@ function pruneTree(root: FileNode): void {
   dirs.sort((a, b) => b.depth - a.depth);
   for (const { node, subtree } of dirs) {
     if (count <= MAX_TREE_NODES) break;
-    if (node === root || !node.children) continue;
+    if (node === root || !node.children || node.children.length === 0) continue;
     let below = 0;
     for (const c of node.children) {
       if (c.type === 'dir' && !c.children) below += (subtreeOf.get(c) ?? 1) - 1;

@@ -53,31 +53,38 @@ if [ -z "$CLIENT_UID" ]; then
   # Console user (the logged-in GUI user).
   CLIENT_UID="$(stat -f '%u' /dev/console 2>/dev/null || echo '')"
 fi
-if [ -z "$CLIENT_UID" ]; then
-  echo "could not determine client uid; pass it as arg 2" >&2
+if [ -z "$CLIENT_UID" ] || ! [[ "$CLIENT_UID" =~ ^[0-9]+$ ]]; then
+  echo "invalid or missing numeric client uid; pass a numeric uid as arg 2" >&2
   exit 1
 fi
 
 echo "Installing ${LABEL} (authorizing uid ${CLIENT_UID})"
 
-# --- copy binary -------------------------------------------------------------
-mkdir -p "$(dirname "$HELPER_DST")"
-cp -f "$BIN_SRC" "$HELPER_DST"
-chown root:wheel "$HELPER_DST"
-chmod 544 "$HELPER_DST"
+# --- stop any running instance BEFORE replacing binary/plist -----------------
+launchctl bootout system "$PLIST_DST" 2>/dev/null || launchctl bootout "system/${LABEL}" 2>/dev/null || true
+# Wait briefly for launchd teardown so bootstrap doesn't race bootout.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if ! launchctl print "system/${LABEL}" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.2
+done
+rm -f "$SOCKET" 2>/dev/null || true
 
-# --- write plist -------------------------------------------------------------
-cp -f "${SCRIPT_DIR}/${LABEL}.plist" "$PLIST_DST"
-chown root:wheel "$PLIST_DST"
-chmod 644 "$PLIST_DST"
+# --- install binary & plist atomically (never follow symlinks or truncate mapped binary) ---
+mkdir -p "$(dirname "$HELPER_DST")"
+install -o root -g wheel -m 544 "$BIN_SRC" "$HELPER_DST"
+install -o root -g wheel -m 644 "${SCRIPT_DIR}/${LABEL}.plist" "$PLIST_DST"
 
 # --- write allowed-uid -------------------------------------------------------
 mkdir -p "$SUPPORT_DIR"
 chown root:wheel "$SUPPORT_DIR"
 chmod 755 "$SUPPORT_DIR"
-printf '%s\n' "$CLIENT_UID" > "$ALLOWED_UID_FILE"
-chown root:wheel "$ALLOWED_UID_FILE"
-chmod 644 "$ALLOWED_UID_FILE"
+TMP_UID="$(mktemp "${SUPPORT_DIR}/.allowed-uid.XXXXXX")"
+printf '%s\n' "$CLIENT_UID" > "$TMP_UID"
+chown root:wheel "$TMP_UID"
+chmod 644 "$TMP_UID"
+mv -f "$TMP_UID" "$ALLOWED_UID_FILE"
 
 # --- newsyslog drop-in -------------------------------------------------------
 # The LaunchDaemon appends stderr to /var/log/... forever; without rotation a
@@ -85,19 +92,21 @@ chmod 644 "$ALLOWED_UID_FILE"
 # this drop-in up automatically (no daemon cooperation needed): rotate at
 # 1 MB (1024 KB), keep 3 rotated files.
 NEWSYSLOG_CONF="/etc/newsyslog.d/${LABEL}.conf"
-cat > "$NEWSYSLOG_CONF" <<'EOF'
+TMP_NEWSYSLOG="$(mktemp "/etc/newsyslog.d/.${LABEL}.XXXXXX")"
+cat > "$TMP_NEWSYSLOG" <<'EOF'
 # logfilename                                [owner:group] mode count size when  flags
 /var/log/com.dronx.maccleaner.fanhelper.log                 644  3     1024 *     J
 EOF
-chown root:wheel "$NEWSYSLOG_CONF"
-chmod 644 "$NEWSYSLOG_CONF"
+chown root:wheel "$TMP_NEWSYSLOG"
+chmod 644 "$TMP_NEWSYSLOG"
+mv -f "$TMP_NEWSYSLOG" "$NEWSYSLOG_CONF"
 
 # --- (re)bootstrap the daemon ------------------------------------------------
-# Bootout any prior instance first (ignore errors on fresh install).
-launchctl bootout system "$PLIST_DST" 2>/dev/null || true
-rm -f "$SOCKET" 2>/dev/null || true
-launchctl bootstrap system "$PLIST_DST"
 launchctl enable "system/${LABEL}" 2>/dev/null || true
+if ! launchctl bootstrap system "$PLIST_DST"; then
+  sleep 0.5
+  launchctl bootstrap system "$PLIST_DST"
+fi
 launchctl kickstart -k "system/${LABEL}" 2>/dev/null || true
 
 echo "Installed. Daemon socket: ${SOCKET}"

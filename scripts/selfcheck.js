@@ -88,3 +88,89 @@ rects.forEach((r, i) => {
   assert.ok(r.x >= -1e-9 && r.y >= -1e-9 && r.x + r.w <= 40 + 1e-6 && r.y + r.h <= 35 + 1e-6, 'inside the box');
 });
 console.log('selfcheck: treemap ok');
+
+// Path containment & ancestor-of-blocked-system-path guard (DELETE-only).
+const { isInside, isBlocked, isBlockedOrAncestor } = require('../dist/utils/pathSanitizer');
+assert.ok(isInside('/tmp/scan', '/tmp/scan/..cache'), 'dotdot-prefixed filename is inside root');
+assert.ok(isInside('/tmp/scan', '/tmp/scan/..cache/file.txt'));
+assert.ok(!isInside('/tmp/scan', '/tmp/scan-other/file.txt'));
+assert.ok(!isInside('/tmp/scan', '/tmp/scan/../outside'));
+assert.ok(isBlocked('/etc'));
+assert.ok(isBlockedOrAncestor('/'));
+assert.ok(isBlockedOrAncestor(path.join(home, 'Library')));
+assert.ok(!isBlocked(path.join(home, 'Library')), '~/Library stays scannable');
+assert.ok(!isBlockedOrAncestor(path.join(home, 'Library', 'Caches', 'com.example.app')));
+console.log('selfcheck: path sanitizer ok');
+
+// Linear-time glob matcher: multi-globstar zero-dir + ReDoS immunity.
+const { compileIgnoreList } = require('../dist/utils/glob');
+const redos = compileIgnoreList(['*a*a*a*a*a*a*a*a*a*a*a*a*b']);
+const t0 = Date.now();
+assert.strictEqual(redos[0].test('/tmp/' + 'a'.repeat(40) + 'c', 'a'.repeat(40) + 'c'), false);
+assert.ok(Date.now() - t0 < 100, 'glob matcher must be polynomial / non-ReDoS');
+const multiGlob = compileIgnoreList(['/a/**/b/**/c']);
+assert.ok(multiGlob[0].test('/a/b/c', 'c'), 'multi-globstar matches zero intermediate dirs');
+assert.ok(multiGlob[0].test('/a/x/b/y/z/c/sub', 'sub'), 'multi-globstar matches nested dirs and descendants');
+assert.ok(!multiGlob[0].test('/a/x/c', 'c'));
+console.log('selfcheck: glob ok');
+
+// XML1 plist fallback parser (<data>, <date>, nested <dict>, flat string <array>).
+const { parsePlistXmlTopLevel } = require('../dist/utils/plist');
+const parsedPlist = parsePlistXmlTopLevel(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.App</string>
+  <key>EmptyStr</key><string/>
+  <key>EmptyData</key><data/>
+  <key>BinaryBlob</key><data>AAAA</data>
+  <key>BuiltAt</key><date>2026-01-01T00:00:00Z</date>
+  <key>Nested</key><dict><key>CFBundleIdentifier</key><string>wrong</string></dict>
+  <key>ProgramArguments</key><array><string>/usr/bin/true</string><string/>
+  <string>--flag</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>Disabled</key><false/>
+</dict></plist>`);
+assert.strictEqual(parsedPlist.CFBundleIdentifier, 'com.example.App');
+assert.strictEqual(parsedPlist.EmptyStr, '');
+assert.strictEqual(parsedPlist.EmptyData, undefined);
+assert.deepStrictEqual(parsedPlist.ProgramArguments, ['/usr/bin/true', '', '--flag']);
+assert.strictEqual(parsedPlist.RunAtLoad, true);
+assert.strictEqual(parsedPlist.Disabled, false);
+console.log('selfcheck: plist xml1 ok');
+
+// Sparkle version comparison & appcast filtering.
+const { cmpVersion, parseAppcastLatest } = require('../dist/services/updater');
+assert.strictEqual(cmpVersion('1.2.3+build45', '1.2.3'), 0, '+build metadata ignored');
+assert.ok(cmpVersion('2.0', '2.0-beta.1') > 0, 'release beats prerelease');
+assert.strictEqual(cmpVersion('1.0-dev', '1.0-beta'), 0, 'both prerelease tokens equal');
+assert.strictEqual(cmpVersion('1.0.rc1', '1.0') < 0, true);
+assert.strictEqual(cmpVersion('2.0-stable', '2.0'), 0, 'non-prerelease suffix not falsely flagged');
+const appcast = `<?xml version="1.0"?><rss><channel>
+  <!-- <item><sparkle:version>99.0</sparkle:version></item> -->
+  <item><sparkle:channel>beta</sparkle:channel><sparkle:version>5.0</sparkle:version></item>
+  <item><enclosure sparkle:os="windows" sparkle:version="6.0"/></item>
+  <item><sparkle:minimumSystemVersion>16.0</sparkle:minimumSystemVersion><sparkle:version>4.0</sparkle:version></item>
+  <item><sparkle:maximumSystemVersion>13.0</sparkle:maximumSystemVersion><sparkle:version>3.5</sparkle:version></item>
+  <item><enclosure sparkle:version='3.1' sparkle:shortVersionString='3.1.0'/></item>
+</channel></rss>`;
+assert.deepStrictEqual(parseAppcastLatest(appcast, '14.5'), { build: '3.1', short: '3.1.0' });
+console.log('selfcheck: sparkle appcast ok');
+
+// Teams2 cache exclusion & .eslintcache file rule.
+assert.ok(cacheExcluded('com.microsoft.teams2'));
+const eslintTree = dir(home, [
+  dir(path.join(home, 'proj'), [file(path.join(home, 'proj', '.eslintcache'), 5000)]),
+]);
+const eslintPaths = collectCleanupSuggestions(eslintTree, []).flatMap((g) => g.items.map((i) => i.path));
+assert.ok(eslintPaths.includes(path.join(home, 'proj', '.eslintcache')), '.eslintcache matched as file');
+console.log('selfcheck: macClean & cleanupRules ok');
+
+// Inline <script> syntax check for single-file HTML frontends.
+const fs = require('fs');
+for (const rel of ['public/index.html', 'public/panel.html']) {
+  const html = fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+  const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
+  assert.ok(scripts.length > 0, `${rel} must contain at least one inline script`);
+  for (const code of scripts) new Function(code);
+}
+console.log('selfcheck: html inline scripts ok');
+

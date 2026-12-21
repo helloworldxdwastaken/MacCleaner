@@ -80,6 +80,7 @@ export function createApp(publicDir: string, token: string): express.Express {
   app.use((_req: express.Request, res: express.Response, next: express.NextFunction) => {
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
     next();
   });
 
@@ -160,6 +161,7 @@ export function createApp(publicDir: string, token: string): express.Express {
     app.get(route, (_req, res) => {
       if (!panel) return void res.status(404).end();
       res.set('Cache-Control', 'no-store');
+      res.set('Content-Security-Policy', "frame-ancestors 'none'");
       res.type('html').send(panel);
     });
   }
@@ -167,16 +169,20 @@ export function createApp(publicDir: string, token: string): express.Express {
     // The HTML carries the per-launch token — it must never persist in any
     // disk cache (browser back/forward, intermediaries, anything).
     res.set('Cache-Control', 'no-store');
+    res.set('Content-Security-Policy', "frame-ancestors 'none'");
     res.type('html').send(injected);
   });
   // The raw public/index.html (original CSP, cacheable) must not be reachable
   // beside the hardened copy — serve the token-injected, hash-locked version
-  // for this exact path too. (Only / gets it from static being index:false.)
+  // for this exact path too.
   app.get('/index.html', (_req, res) => {
     res.set('Cache-Control', 'no-store');
+    res.set('Content-Security-Policy', "frame-ancestors 'none'");
     res.type('html').send(injected);
   });
-  app.use(express.static(publicDir, { index: false }));
+  // Mount ONLY /assets statically so path tricks like //index.html or
+  // /%69ndex.html can never fall through and serve raw unhardened HTML.
+  app.use('/assets', express.static(path.join(publicDir, 'assets')));
 
   app.use('/api', notFoundHandler);
   app.use(errorHandler);
@@ -224,15 +230,13 @@ export function startServer(opts: StartOptions): Promise<RunningServer> {
 
   return new Promise<RunningServer>((resolve, reject) => {
     // Migrate any pre-rebrand TreeMap app data before anything reads it, then
-    // start the scheduler and bind the socket. A migration failure is logged
-    // (inside migrateLegacyDataDir) and non-fatal — the app still starts fresh.
+    // bind the socket and start the scheduler once listening succeeds.
     migrateLegacyDataDir().finally(() => {
-      // Recurring scans (and their growth alerts) live for the server's lifetime.
-      startScheduler();
-
       server.once('error', reject);
       server.listen(opts.port ?? 0, host, () => {
         server.removeListener('error', reject);
+        // Recurring scans (and their growth alerts) live for the server's lifetime.
+        startScheduler();
         const addr = server.address();
         const port = typeof addr === 'object' && addr ? addr.port : (opts.port ?? 0);
         resolve({ server, port, token, shutdown });

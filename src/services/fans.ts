@@ -309,7 +309,7 @@ class DaemonSession {
         this.connecting = null;
 
         sock.on('data', (chunk: string) => this.onData(chunk));
-        const onGone = () => this.teardown(new Error('daemon connection lost'));
+        const onGone = () => this.teardown(sock, new Error('daemon connection lost'));
         sock.once('error', onGone);
         sock.once('close', onGone);
         if (this.pending.length === 0) sock.unref();
@@ -339,11 +339,19 @@ class DaemonSession {
     if (this.pending.length === 0 && this.socket) this.socket.unref();
   }
 
-  private teardown(err: Error): void {
+  private teardown(target: net.Socket | null, err: Error): void {
+    // Ignore deferred close/error events from an older socket after a newer
+    // socket has already replaced it.
+    if (target && this.socket !== target) return;
     const sock = this.socket;
     this.socket = null;
     this.buffer = '';
-    if (sock && !sock.destroyed) sock.destroy();
+    if (sock) {
+      sock.removeAllListeners('close');
+      sock.removeAllListeners('error');
+      sock.on('error', () => {});
+      if (!sock.destroyed) sock.destroy();
+    }
     for (const req of this.pending.splice(0)) {
       clearTimeout(req.timer);
       req.reject(err);
@@ -354,12 +362,12 @@ class DaemonSession {
   async send(op: Record<string, unknown>, timeoutMs = 5_000): Promise<DaemonReply> {
     await this.connect();
     const sock = this.socket;
-    if (!sock) throw new Error('daemon not connected');
+    if (!sock || sock.destroyed) throw new Error('daemon not connected');
     return new Promise<DaemonReply>((resolve, reject) => {
       const timer = setTimeout(() => {
         // A missed reply desynchronizes the FIFO — drop the connection so the
         // reconnect path re-establishes clean state.
-        this.teardown(new Error('daemon request timed out'));
+        this.teardown(sock, new Error('daemon request timed out'));
       }, timeoutMs);
       timer.unref();
       this.pending.push({ resolve, reject, timer });
@@ -395,8 +403,10 @@ const session = new DaemonSession();
 
 /* ─────────────────── Desired-boost state + application ─────────────────── */
 
-/** User-requested boost (percent applies per the `fan` selector). */
-let userBoost: BoostRequest | null = null;
+/** User-requested all-fan boost percent (>0), or null. */
+let userBoostAll: number | null = null;
+/** User-requested per-fan boost percents (>0) for Custom mode on multi-fan Macs. */
+const userBoostFans = new Map<number, number>();
 /** Rules-engine boost percent (applies to all fans), or null when released. */
 let engineBoostPercent: number | null = null;
 /** Fans we most recently commanded, to detect shrinking sets. */
@@ -408,6 +418,15 @@ let reconnectAttempts = 0;
 let heartbeatTimer: NodeJS.Timeout | null = null;
 let reconnectTimer: NodeJS.Timeout | null = null;
 let engineSuppressedUntil = 0;
+
+function hasUserBoost(): boolean {
+  return (userBoostAll !== null && userBoostAll > 0) || userBoostFans.size > 0;
+}
+
+function clearUserBoost(): void {
+  userBoostAll = null;
+  userBoostFans.clear();
+}
 
 /**
  * Percent is RELATIVE TO EACH FAN'S [min,max] SPAN — it is not an absolute
@@ -435,10 +454,10 @@ function desiredPercents(fans: FanInfo[]): Map<number, number> {
   const desired = new Map<number, number>();
   for (const f of fans) {
     let p = -1;
-    if (userBoost && (userBoost.fan === 'all' || userBoost.fan === f.id)) {
-      p = Math.max(p, userBoost.percent);
-    }
-    if (engineBoostPercent !== null) p = Math.max(p, engineBoostPercent);
+    if (userBoostAll !== null && userBoostAll > 0) p = Math.max(p, userBoostAll);
+    const perFan = userBoostFans.get(f.id);
+    if (perFan !== undefined && perFan > 0) p = Math.max(p, perFan);
+    if (engineBoostPercent !== null && engineBoostPercent > 0) p = Math.max(p, engineBoostPercent);
     // Percent 0 is a no-op by contract: drop it so the fan is released to
     // auto rather than pinned at its hardware floor.
     if (p > 0) desired.set(f.id, thermalMax ? 100 : p);
@@ -447,7 +466,7 @@ function desiredPercents(fans: FanInfo[]): Map<number, number> {
 }
 
 function anyBoostDesired(): boolean {
-  return userBoost !== null || engineBoostPercent !== null;
+  return hasUserBoost() || (engineBoostPercent !== null && engineBoostPercent > 0);
 }
 
 /**
@@ -459,6 +478,11 @@ async function applyDesired(): Promise<BoostResult> {
   try {
     const status = await readStatus();
     fans = status.fans;
+    const hot = status.temps?.hottest?.value;
+    if (typeof hot === 'number' && Number.isFinite(hot)) {
+      if (hot >= 90) thermalMax = true;
+      else if (hot <= 80) thermalMax = false;
+    }
   } catch (err) {
     // Transient status-read failure: while a boost is in demand, fall back to
     // the last known min/max table instead of leaving the daemon unpinned —
@@ -581,7 +605,10 @@ function startHeartbeat(): void {
           enqueueApply().catch(() => {});
         }
         return readStatus().then((st) => {
-          const hot = st.temps?.hottest?.value ?? 0;
+          const hot = st.temps?.hottest?.value;
+          // Never treat a missing/unreadable sensor as 0 °C (which would
+          // falsely clear thermalMax while the Mac may still be hot).
+          if (typeof hot !== 'number' || !Number.isFinite(hot)) return;
           const want = hot >= 90 ? true : hot <= 80 ? false : thermalMax;
           if (want !== thermalMax) {
             thermalMax = want;
@@ -652,8 +679,8 @@ export type BoostSource = 'user' | 'rules' | 'both' | 'external' | null;
  * must not be claimed as a 'user' boost.
  */
 export async function boostSource(fans?: FanInfo[]): Promise<BoostSource> {
-  const user = userBoost !== null;
-  const rules = engineBoostPercent !== null;
+  const user = hasUserBoost();
+  const rules = engineBoostPercent !== null && engineBoostPercent > 0;
   if (user && rules) return 'both';
   if (user) return 'user';
   if (rules) return 'rules';
@@ -677,8 +704,46 @@ export async function startBoost(req: BoostRequest): Promise<BoostResult> {
   if (typeof req.percent !== 'number' || !Number.isFinite(req.percent)) {
     throw new Error('percent must be a number');
   }
-  userBoost = { fan: req.fan, percent: Math.min(100, Math.max(0, req.percent)) };
-  return enqueueApply();
+  const pct = Math.min(100, Math.max(0, req.percent));
+  const prevAll = userBoostAll;
+  const prevFans = new Map(userBoostFans);
+
+  if (req.fan === 'all') {
+    userBoostFans.clear();
+    userBoostAll = pct > 0 ? pct : null;
+  } else {
+    // Switching from an all-fan boost to Custom per-fan control preserves the
+    // existing percent for sibling fans until the user moves them.
+    if (userBoostAll !== null && lastFans) {
+      for (const f of lastFans) {
+        if (f.id !== req.fan && !userBoostFans.has(f.id)) userBoostFans.set(f.id, userBoostAll);
+      }
+      userBoostAll = null;
+    }
+    if (pct > 0) userBoostFans.set(req.fan, pct);
+    else userBoostFans.delete(req.fan);
+  }
+
+  try {
+    const res = await enqueueApply();
+    // If every attempted fan failed (or an out-of-range fan index matched zero
+    // fans when pct > 0), roll back so phantom boost demand never lingers.
+    const targetApplied =
+      req.fan === 'all'
+        ? res.applied.some((a) => a.ok)
+        : res.applied.some((a) => a.fan === req.fan && a.ok);
+    if (pct > 0 && !targetApplied) {
+      userBoostAll = prevAll;
+      userBoostFans.clear();
+      for (const [k, v] of prevFans) userBoostFans.set(k, v);
+    }
+    return res;
+  } catch (err) {
+    userBoostAll = prevAll;
+    userBoostFans.clear();
+    for (const [k, v] of prevFans) userBoostFans.set(k, v);
+    throw err;
+  }
 }
 
 /**
@@ -687,8 +752,9 @@ export async function startBoost(req: BoostRequest): Promise<BoostResult> {
  * doesn't immediately re-trigger against the user's explicit intent).
  */
 export async function stopBoost(): Promise<void> {
-  userBoost = null;
+  clearUserBoost();
   engineBoostPercent = null;
+  thermalMax = false;
   engineLatched.clear();
   engineSuppressedUntil = Date.now() + ENGINE_SUPPRESS_MS;
   await enqueueApply();
@@ -856,6 +922,7 @@ export async function saveRules(raw: unknown): Promise<FanRulesConfig> {
 /* ─────────────────────── Auto-boost rules engine ─────────────────────── */
 
 let engineTimer: NodeJS.Timeout | null = null;
+let engineTickBusy = false;
 /** Rule indexes currently latched (triggered and not yet released). */
 const engineLatched = new Set<number>();
 
@@ -865,36 +932,42 @@ function domainTemp(temps: FanTemps, domain: FanRuleDomain): number | undefined 
 }
 
 async function engineTick(cfg: FanRulesConfig): Promise<void> {
+  if (engineTickBusy) return;
   if (!cfg.enabled || cfg.rules.length === 0) return;
-  if (!(await probeDaemon())) return; // daemon not installed — engine is inert
+  engineTickBusy = true;
+  try {
+    if (!(await probeDaemon())) return; // daemon not installed — engine is inert
 
-  const status = await readStatus();
-  const suppressed = Date.now() < engineSuppressedUntil;
+    const status = await readStatus();
+    const suppressed = Date.now() < engineSuppressedUntil;
 
-  let demand: number | null = null;
-  cfg.rules.forEach((rule, idx) => {
-    const temp = domainTemp(status.temps, rule.domain);
-    if (temp === undefined) {
-      engineLatched.delete(idx);
-      return;
-    }
-    if (engineLatched.has(idx)) {
-      // Already boosting for this rule: release below threshold − hysteresis.
-      if (temp <= rule.threshold - HYSTERESIS_C) engineLatched.delete(idx);
-    } else if (!suppressed && temp >= rule.threshold) {
-      engineLatched.add(idx);
-    }
-    if (engineLatched.has(idx)) {
-      demand = demand === null ? rule.targetPercent : Math.max(demand, rule.targetPercent);
-    }
-  });
+    let demand: number | null = null;
+    cfg.rules.forEach((rule, idx) => {
+      const temp = domainTemp(status.temps, rule.domain);
+      if (temp === undefined) {
+        engineLatched.delete(idx);
+        return;
+      }
+      if (engineLatched.has(idx)) {
+        // Already boosting for this rule: release below threshold − hysteresis.
+        if (temp <= rule.threshold - HYSTERESIS_C) engineLatched.delete(idx);
+      } else if (!suppressed && temp >= rule.threshold) {
+        engineLatched.add(idx);
+      }
+      if (engineLatched.has(idx) && rule.targetPercent > 0) {
+        demand = demand === null ? rule.targetPercent : Math.max(demand, rule.targetPercent);
+      }
+    });
 
-  if (demand !== engineBoostPercent) {
-    engineBoostPercent = demand;
-    // The apply-time clamp (never below the current auto target; 0% = no-op)
-    // is enforced inside applyDesired, so the engine path gets the same
-    // additive-only guarantees the manual path does.
-    await enqueueApply();
+    if (demand !== engineBoostPercent) {
+      engineBoostPercent = demand;
+      // The apply-time clamp (never below the current auto target; 0% = no-op)
+      // is enforced inside applyDesired, so the engine path gets the same
+      // additive-only guarantees the manual path does.
+      await enqueueApply();
+    }
+  } finally {
+    engineTickBusy = false;
   }
 }
 
@@ -902,18 +975,15 @@ function restartEngine(cfg: FanRulesConfig): void {
   if (engineTimer) clearInterval(engineTimer);
   engineTimer = null;
   // Latches are keyed by rule INDEX — after an edit index N is a different
-  // rule, so a stale latch would boost for a rule that never triggered.
+  // rule, so clear stale latches AND release any prior engine boost immediately
+  // (the next tick re-applies if a new rule still matches).
   engineLatched.clear();
-  if (process.platform !== 'darwin') return;
-  if (!cfg.enabled || cfg.rules.length === 0) {
-    // Rules turned off: drop any engine demand (user boost is untouched).
-    engineLatched.clear();
-    if (engineBoostPercent !== null) {
-      engineBoostPercent = null;
-      enqueueApply().catch(() => {});
-    }
-    return;
+  if (engineBoostPercent !== null) {
+    engineBoostPercent = null;
+    enqueueApply().catch(() => {});
   }
+  if (process.platform !== 'darwin') return;
+  if (!cfg.enabled || cfg.rules.length === 0) return;
   engineTimer = setInterval(() => {
     engineTick(cfg).catch((err) => {
       console.error('[maccleaner] fan rules engine tick failed:', err instanceof Error ? err.message : err);
@@ -927,7 +997,9 @@ async function initEngine(): Promise<void> {
   if (process.platform !== 'darwin') return;
   restartEngine(await getRules());
 }
-void initEngine();
+void initEngine().catch((err) => {
+  console.error('[maccleaner] fan rules engine init failed:', err instanceof Error ? err.message : err);
+});
 
 /* ─────────────────── Install / uninstall (osascript) ─────────────────── */
 
@@ -940,6 +1012,7 @@ function appleScriptQuote(s: string): string {
 }
 
 const USER_CANCELLED_RE = /user cancell?ed|-128/i;
+let helperOpInFlight = false;
 
 /**
  * Stage the install kit into a fresh dir under /tmp and return its paths.
@@ -952,17 +1025,22 @@ async function stageKit(files: string[]): Promise<{ stagedDir: string; staged: M
   if (!kit) throw new Error('fan helper kit not found (build native/fanhelper first)');
   const stagedDir = await fsp.mkdtemp('/tmp/maccleaner-fanhelper-');
   const staged = new Map<string, string>();
-  for (const name of files) {
-    const src =
-      name === 'maccleaner-fanhelperd'
-        ? kit.binary
-        : path.join(kit.dir, name);
-    const dst = path.join(stagedDir, name);
-    await fsp.copyFile(src, dst);
-    await fsp.chmod(dst, name.endsWith('.plist') ? 0o644 : 0o755);
-    staged.set(name, dst);
+  try {
+    for (const name of files) {
+      const src =
+        name === 'maccleaner-fanhelperd'
+          ? kit.binary
+          : path.join(kit.dir, name);
+      const dst = path.join(stagedDir, name);
+      await fsp.copyFile(src, dst);
+      await fsp.chmod(dst, name.endsWith('.plist') ? 0o644 : 0o755);
+      staged.set(name, dst);
+    }
+    return { stagedDir, staged };
+  } catch (err) {
+    fsp.rm(stagedDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
   }
-  return { stagedDir, staged };
 }
 
 async function runAsAdmin(command: string): Promise<{ cancelled: boolean; error?: string }> {
@@ -984,6 +1062,10 @@ async function runAsAdmin(command: string): Promise<{ cancelled: boolean; error?
  */
 export async function installHelper(opts: { dryRun?: boolean } = {}): Promise<HelperActionResult> {
   if (process.platform !== 'darwin') return { status: 'failed', message: 'macOS only' };
+  if (!opts.dryRun && helperOpInFlight) {
+    return { status: 'failed', message: 'A fan helper install or uninstall is already in progress' };
+  }
+  if (!opts.dryRun) helperOpInFlight = true;
   let stagedDir: string | null = null;
   try {
     const kitFiles = ['maccleaner-fanhelperd', 'install.sh', 'uninstall.sh', `${HELPER_LABEL}.plist`];
@@ -1010,6 +1092,7 @@ export async function installHelper(opts: { dryRun?: boolean } = {}): Promise<He
   } catch (err) {
     return { status: 'failed', message: err instanceof Error ? err.message : String(err) };
   } finally {
+    if (!opts.dryRun) helperOpInFlight = false;
     if (stagedDir) fsp.rm(stagedDir, { recursive: true, force: true }).catch(() => {});
   }
 }
@@ -1017,6 +1100,10 @@ export async function installHelper(opts: { dryRun?: boolean } = {}): Promise<He
 /** Uninstall via ONE admin prompt: restores auto, boots out, removes files. */
 export async function uninstallHelper(opts: { dryRun?: boolean } = {}): Promise<HelperActionResult> {
   if (process.platform !== 'darwin') return { status: 'failed', message: 'macOS only' };
+  if (!opts.dryRun && helperOpInFlight) {
+    return { status: 'failed', message: 'A fan helper install or uninstall is already in progress' };
+  }
+  if (!opts.dryRun) helperOpInFlight = true;
   let stagedDir: string | null = null;
   try {
     const { stagedDir: dir, staged } = await stageKit(['uninstall.sh']);
@@ -1033,8 +1120,9 @@ export async function uninstallHelper(opts: { dryRun?: boolean } = {}): Promise<
     // now void the local boost state. Clearing before the prompt would leave
     // the app believing nothing is boosted while a cancelled prompt lets the
     // boosts keep running.
-    userBoost = null;
+    clearUserBoost();
     engineBoostPercent = null;
+    thermalMax = false;
     engineLatched.clear();
     stopHeartbeat();
     session.close();
@@ -1043,6 +1131,7 @@ export async function uninstallHelper(opts: { dryRun?: boolean } = {}): Promise<
   } catch (err) {
     return { status: 'failed', message: err instanceof Error ? err.message : String(err) };
   } finally {
+    if (!opts.dryRun) helperOpInFlight = false;
     if (stagedDir) fsp.rm(stagedDir, { recursive: true, force: true }).catch(() => {});
   }
 }
@@ -1061,8 +1150,9 @@ export function shutdownFans(): void {
   if (reconnectTimer) clearTimeout(reconnectTimer);
   reconnectTimer = null;
   const hadBoost = anyBoostDesired();
-  userBoost = null;
+  clearUserBoost();
   engineBoostPercent = null;
+  thermalMax = false;
   engineLatched.clear();
   if (hadBoost && session.connected) {
     // Fire-and-forget; do not wait for the reply.

@@ -99,6 +99,10 @@ privacyRouter.post('/privacy/browser-cache-plan', async (req: Request, res: Resp
       throw new AppError(500, 'SCAN_FAILED', scan.error || 'Cache scan failed');
     }
     if (scan.status === 'running') {
+      scan.cancelled = true;
+      scan.status = 'error';
+      scan.error = 'timed out';
+      scan.finishedAt = Date.now();
       throw new AppError(504, 'SCAN_TIMEOUT', 'Cache scan timed out — try again.');
     }
     throw new AppError(500, 'SCAN_INCOMPLETE', 'Cache scan did not finish in time — try again.');
@@ -121,6 +125,7 @@ privacyRouter.post('/privacy/browser-cache-plan', async (req: Request, res: Resp
  * poisoning the activity feed.
  */
 privacyRouter.post('/privacy/browser-cache-credit', async (req: Request, res: Response) => {
+  requireMac();
   const id = typeof req.body?.id === 'string' ? req.body.id : '';
   const name = browserName(id);
   if (!name) {

@@ -13,7 +13,7 @@
  *    restarting; updates require a code-signed build on macOS, so failures
  *    there are logged and otherwise ignored.
  */
-const { app, BrowserWindow, Tray, Menu, Notification, shell, ipcMain, dialog, nativeImage, net } = require('electron');
+const { app, BrowserWindow, Tray, Menu, Notification, shell, ipcMain, dialog, nativeImage, net, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -86,7 +86,9 @@ function flushPendingScans() {
 
 /** Directory args from a launch/second launch (Windows/Linux drag-onto-icon). */
 function scanPathsFromArgv(argv) {
-  return argv.slice(1).filter((arg) => {
+  // In dev (`electron .`), argv[1] is the app directory itself — skip it.
+  const start = app.isPackaged ? 1 : 2;
+  return argv.slice(start).filter((arg) => {
     if (arg.startsWith('-')) return false;
     try {
       return fs.statSync(arg).isDirectory();
@@ -96,22 +98,35 @@ function scanPathsFromArgv(argv) {
   });
 }
 
-ipcMain.handle('treemap:resolve-scan-path', (_event, p) => {
+ipcMain.handle('treemap:resolve-scan-path', (event, p) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return null;
   if (typeof p !== 'string' || !p) return null;
   return toScannableDir(p);
 });
 
 /* Update-preference IPC (Preferences → General → Software updates). */
-ipcMain.handle('updates:get', () => autoUpdatesEnabled());
-ipcMain.on('updates:set', (_event, on) => {
+ipcMain.handle('updates:get', (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return false;
+  return autoUpdatesEnabled();
+});
+ipcMain.on('updates:set', (event, on) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
   writeUpdatePrefs({ autoFetch: on === true });
   if (on === true) {
     fallbackMode = false; // a rebuild may now be signed — try the real channel
     ghCheckedAt = 0;
     setupAutoUpdates(); // re-arms the 6h cadence (guarded against re-entry)
-  } else if (updateTimer) {
-    clearInterval(updateTimer);
-    updateTimer = null;
+  } else {
+    if (updateTimer) {
+      clearInterval(updateTimer);
+      updateTimer = null;
+    }
+    try {
+      const { autoUpdater } = require('electron-updater');
+      autoUpdater.autoInstallOnAppQuit = false;
+    } catch {
+      /* electron-updater optional */
+    }
   }
 });
 
@@ -174,23 +189,16 @@ function createWindow(port) {
     if (!url.startsWith(`http://127.0.0.1:${port}/`)) event.preventDefault();
   });
 
-  // Any external link (e.g. future "About") opens in the real browser, not in-app.
+  // Never allow child BrowserWindows (which would inherit preload.js without
+  // our navigation guards). External https links open in the OS browser.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    // Parse — never prefix-match. A startsWith('http://127.0.0.1') check also
-    // admits 127.0.0.10, 127.0.0.1.evil.com and every other local port; only
-    // the app's own origin may open in-app (it would get the preload bridge).
     let parsed;
     try {
       parsed = new URL(url);
     } catch {
-      return { action: 'deny' }; // unparseable → not ours, not openable
+      return { action: 'deny' };
     }
-    if (parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1' && parsed.port === String(port)) {
-      return { action: 'allow' };
-    }
-    // Everything else: only https reaches the OS handler — never http,
-    // file:// or custom schemes (which could launch arbitrary handlers).
-    if (/^https:\/\//i.test(url)) shell.openExternal(url);
+    if (parsed.protocol === 'https:') shell.openExternal(parsed.toString());
     return { action: 'deny' };
   });
 
@@ -351,12 +359,12 @@ function fetchFanStatus() {
         clearTimeout(timer);
         return done(null);
       }
-      let body = '';
-      response.on('data', (chunk) => { body += chunk; });
+      const chunks = [];
+      response.on('data', (chunk) => { chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)); });
       response.on('end', () => {
         clearTimeout(timer);
         try {
-          const parsed = JSON.parse(body);
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           done(parsed && Array.isArray(parsed.fans) ? parsed : null);
         } catch {
           done(null);
@@ -542,8 +550,10 @@ function semverNewer(tag, current) {
 }
 
 function notifyUpdate(body, onClick) {
+  if (!autoUpdatesEnabled()) return;
   if (!Notification.isSupported()) {
-    if (onClick) onClick();
+    // Never auto-invoke onClick (which downloads or opens a browser) without user consent.
+    console.log('[treemap] update notice:', body);
     return;
   }
   const n = new Notification({ title: 'MacCleaner — update available', body });
@@ -554,37 +564,70 @@ function notifyUpdate(body, onClick) {
   n.show();
 }
 
+function isAllowedReleaseUrl(raw) {
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  return (
+    parsed.protocol === 'https:' &&
+    parsed.hostname === 'github.com' &&
+    parsed.pathname.startsWith(`/${GH_REPO}/releases/`)
+  );
+}
+
 function checkGitHubReleases() {
+  if (!autoUpdatesEnabled()) return;
   // Rate-limit: one API call per 6h cadence tick.
   if (Date.now() - ghCheckedAt < 5 * 3600_000) return;
-  ghCheckedAt = Date.now();
   try {
     const req = net.request({
       method: 'GET',
-      host: 'api.github.com',
-      path: `/repos/${GH_REPO}/releases/latest`,
+      url: `https://api.github.com/repos/${GH_REPO}/releases/latest`,
       headers: { 'User-Agent': 'MacCleaner-Updater', Accept: 'application/vnd.github+json' },
     });
+    const timer = setTimeout(() => {
+      try { req.abort(); } catch {}
+    }, 15_000);
+    timer.unref?.();
     req.on('response', (res) => {
-      if (res.statusCode !== 200) return;
-      let body = '';
-      res.on('data', (c) => { body += c; });
+      if (res.statusCode !== 200) {
+        clearTimeout(timer);
+        res.on('data', () => {});
+        res.on('end', () => {});
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      const MAX_BYTES = 256 * 1024;
+      res.on('data', (c) => {
+        const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+        total += buf.byteLength;
+        if (total <= MAX_BYTES) chunks.push(buf);
+      });
+      res.on('error', () => { clearTimeout(timer); });
       res.on('end', () => {
+        clearTimeout(timer);
+        if (total > MAX_BYTES) return;
+        ghCheckedAt = Date.now();
         try {
-          const rel = JSON.parse(body);
+          const rel = JSON.parse(Buffer.concat(chunks).toString('utf8'));
           const version = String(rel.tag_name || '').replace(/^v/, '');
           if (!semverNewer(version, app.getVersion())) return;
-          const url = rel.html_url || '';
+          const url = typeof rel.html_url === 'string' ? rel.html_url : '';
+          if (!isAllowedReleaseUrl(url)) return;
           notifyUpdate(
             `Version ${version} is available — download and install from GitHub.`,
-            () => { if (/^https:\/\//i.test(url)) shell.openExternal(url); }
+            () => { shell.openExternal(url); }
           );
         } catch {
           /* malformed release payload — wait for the next tick */
         }
       });
     });
-    req.on('error', () => {});
+    req.on('error', () => { clearTimeout(timer); });
     req.end();
   } catch {
     /* network unavailable — next tick */
@@ -612,6 +655,7 @@ function setupAutoUpdates() {
     for (const ev of ['update-available', 'update-downloaded', 'error']) autoUpdater.removeAllListeners(ev);
 
     autoUpdater.on('update-available', (info) => {
+      if (!autoUpdatesEnabled()) return;
       notifyUpdate(`Version ${info.version} is available — download and install.`, () => {
         if (updateDownloading) return; // one download at a time
         updateDownloading = true;
@@ -620,6 +664,7 @@ function setupAutoUpdates() {
     });
     autoUpdater.on('update-downloaded', (info) => {
       updateDownloading = false;
+      if (!autoUpdatesEnabled()) return;
       notifyUpdate(`Version ${info.version} is ready — restart to update.`);
       if (updateDialogOpen) return; // already asking — never stack dialogs
       updateDialogOpen = true;
@@ -650,14 +695,23 @@ function setupAutoUpdates() {
       }
       console.error('[treemap] auto-update error:', msg);
     });
-    autoUpdater.checkForUpdates().catch(() => fallbackToGitHub());
+    // Transient offline/network rejections must not permanently flip fallbackMode;
+    // signature errors are already routed to fallbackToGitHub() in the 'error' listener.
+    autoUpdater.checkForUpdates().catch((err) => {
+      const msg = (err && (err.message || String(err))) || '';
+      if (/sign|signature|unsigned|staging|checksum/i.test(msg)) fallbackToGitHub();
+    });
   } else {
     fallbackToGitHub();
   }
 
   updateTimer = setInterval(() => {
-    if (fallbackMode) { checkGitHubReleases(); return; }
-    autoUpdater.checkForUpdates().catch(() => fallbackToGitHub());
+    if (!autoUpdatesEnabled()) return;
+    if (!autoUpdater || fallbackMode) { checkGitHubReleases(); return; }
+    autoUpdater.checkForUpdates().catch((err) => {
+      const msg = (err && (err.message || String(err))) || '';
+      if (/sign|signature|unsigned|staging|checksum/i.test(msg)) fallbackToGitHub();
+    });
   }, 6 * 3600_000);
   updateTimer.unref();
 }
@@ -719,6 +773,8 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(() => {
+    // Deny browser-level permission prompts (camera/mic/geolocation/etc.).
+    session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
     buildMenu();
     boot()
       .then(() => {
@@ -745,6 +801,9 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('before-quit', () => {
     if (trayTimer) clearInterval(trayTimer);
+    if (updateTimer) clearInterval(updateTimer);
+    if (panelWin && !panelWin.isDestroyed()) panelWin.destroy();
+    if (tray && !tray.isDestroyed()) tray.destroy();
     // Best-effort: drop any active fan boost so it never outlives the app.
     // shutdownFans() fires an `auto` at the root daemon without awaiting
     // (before-quit doesn't wait for async work); the daemon's own 10-second

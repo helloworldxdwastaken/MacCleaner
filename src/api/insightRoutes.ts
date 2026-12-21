@@ -1,4 +1,5 @@
 import { Router, Request, Response } from 'express';
+import { promises as fsp } from 'fs';
 import { requireScan, clampInt } from './scanRoutes';
 import {
   collectLargestFolders,
@@ -144,7 +145,8 @@ insightRouter.get('/empty-folders', (req: Request, res: Response) => {
 insightRouter.get('/snapshots', guardQueryPath('path'), async (req: Request, res: Response) => {
   const rootPath = req.query.path as string | undefined;
   if (rootPath) {
-    res.json({ rootPath, snapshots: await listSnapshots(rootPath) });
+    const resolved = await fsp.realpath(rootPath).catch(() => rootPath);
+    res.json({ rootPath: resolved, snapshots: await listSnapshots(resolved) });
   } else if (String(req.query.all ?? '') === 'true') {
     res.json({ snapshots: await listAllSnapshotsSlim() });
   } else {

@@ -71,7 +71,7 @@ interface BrowserCacheDef {
 const BROWSERS: BrowserCacheDef[] = [
   { id: 'chrome', name: 'Google Chrome', rel: ['Google', 'Chrome'], app: 'Google Chrome', needsFda: false },
   { id: 'edge', name: 'Microsoft Edge', rel: ['Microsoft Edge'], app: 'Microsoft Edge', needsFda: false },
-  { id: 'brave', name: 'Brave', rel: ['BraveSoftware'], app: 'Brave Browser', needsFda: false },
+  { id: 'brave', name: 'Brave', rel: ['BraveSoftware', 'Brave-Browser'], app: 'Brave Browser', needsFda: false },
   { id: 'firefox', name: 'Firefox', rel: ['Firefox'], app: 'firefox', needsFda: false },
   { id: 'arc', name: 'Arc', rel: ['Arc'], app: 'Arc', needsFda: false },
   { id: 'chromium', name: 'Chromium', rel: ['Chromium'], app: 'Chromium', needsFda: false },
@@ -131,8 +131,13 @@ async function dirSizeCapped(root: string): Promise<DirSize> {
     } catch {
       continue; // unreadable subtree — skip it, keep counting the rest
     }
-    nodes += entries.length;
+    let idx = 0;
     for (const e of entries) {
+      nodes++;
+      if (nodes > WALK_NODE_CAP || ((++idx & 127) === 0 && Date.now() > deadline)) {
+        truncated = true;
+        break;
+      }
       const p = path.join(dir, e.name);
       if (e.isDirectory()) stack.push(p);
       else if (e.isFile()) {
@@ -143,6 +148,7 @@ async function dirSizeCapped(root: string): Promise<DirSize> {
         }
       }
     }
+    if (truncated) break;
   }
   return { bytes: total, truncated };
 }
@@ -153,7 +159,15 @@ const LIST_CACHE_MS = 60_000;
 
 /** List known browser caches with live sizes and running-app guards. */
 export async function browserCaches(): Promise<BrowserCacheItem[]> {
-  if (cacheListCache && Date.now() - cacheListCache.at < LIST_CACHE_MS) return cacheListCache.items;
+  // Never serve a stale 60s cache that had accessDenied entries — if the user
+  // just granted Full Disk Access, re-probe immediately.
+  if (
+    cacheListCache &&
+    Date.now() - cacheListCache.at < LIST_CACHE_MS &&
+    !cacheListCache.items.some((i) => i.accessDenied)
+  ) {
+    return cacheListCache.items;
+  }
   const cachesRoot = path.join(os.homedir(), 'Library', 'Caches');
   const items = await Promise.all(BROWSERS.map((b) => buildItem(b, path.join(cachesRoot, ...b.rel))));
   cacheListCache = { at: Date.now(), items };
@@ -189,7 +203,7 @@ async function buildItem(b: BrowserCacheDef, full: string): Promise<BrowserCache
     try {
       item.running = await isAppRunning(b.app);
     } catch {
-      item.running = false;
+      item.running = true; // fail closed when running check cannot complete
     }
   }
   return item;
@@ -206,7 +220,7 @@ export async function isBrowserRunning(id: string): Promise<boolean> {
   try {
     return await isAppRunning(def.app);
   } catch {
-    return false;
+    return true; // fail closed — never clean a browser cache if running state is unknown
   }
 }
 
@@ -237,7 +251,9 @@ const AUTOMATION_PROBES: Record<string, string> = {
 export const AUTOMATION_TARGETS = Object.keys(AUTOMATION_PROBES);
 
 export function requestAutomation(target: string): Promise<{ granted: boolean; denied: boolean }> {
-  const script = AUTOMATION_PROBES[target];
+  const script = Object.prototype.hasOwnProperty.call(AUTOMATION_PROBES, target)
+    ? AUTOMATION_PROBES[target]
+    : undefined;
   return new Promise((resolve) => {
     if (!script || process.platform !== 'darwin') return resolve({ granted: false, denied: false });
     // 120s: the user needs time to read and answer the system prompt.

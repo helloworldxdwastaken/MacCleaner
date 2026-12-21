@@ -21,7 +21,11 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-# 1) Restore automatic fan control before tearing anything down. Prefer the
+# 1) Stop and unload the daemon first so its heartbeat/reassert loop cannot
+#    re-pin a fan after we restore automatic control.
+launchctl bootout system "$PLIST_DST" 2>/dev/null || launchctl bootout "system/${LABEL}" 2>/dev/null || true
+
+# 2) Restore automatic fan control as a belt-and-braces guarantee. Prefer the
 #    installed helper; fall back to a sibling build binary.
 if [ -x "$HELPER_DST" ]; then
   "$HELPER_DST" auto 2>/dev/null || true
@@ -31,10 +35,6 @@ else
     "${SCRIPT_DIR}/build/maccleaner-fanhelperd" auto 2>/dev/null || true
   fi
 fi
-
-# 2) Stop and unload the daemon (booting it out triggers its SIGTERM handler,
-#    which also restores auto as a belt-and-braces measure).
-launchctl bootout system "$PLIST_DST" 2>/dev/null || true
 
 # 3) Remove all installed files.
 rm -f "$HELPER_DST" 2>/dev/null || true

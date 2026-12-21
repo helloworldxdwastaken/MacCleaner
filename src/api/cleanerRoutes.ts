@@ -159,6 +159,9 @@ cleanerRouter.get('/cleaner/cache-plan', async (_req: Request, res: Response) =>
   while (scan.status === 'running' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 60));
   }
+  if (scan.status === 'error') {
+    throw new AppError(500, 'SCAN_FAILED', scan.error ?? 'Cache scan failed');
+  }
   if (scan.status !== 'complete') {
     // The authorizing scan didn't settle: returning flatPaths now would hand
     // the frontend a list DELETE /api/files would reject wholesale. Accept
@@ -218,6 +221,7 @@ cleanerRouter.post('/cleaner/open-fda', async (_req: Request, res: Response) => 
 const EMPTY_TRASH_CONFIRM_TTL_MS = 30_000;
 /** Issued confirm tokens: token → issued-at epoch ms. */
 const emptyTrashConfirmTokens = new Map<string, number>();
+let emptyTrashInFlight = false;
 
 /** Drop expired confirm tokens so the in-memory map can't grow unbounded. */
 function pruneEmptyTrashConfirmTokens(now: number): void {
@@ -243,6 +247,10 @@ cleanerRouter.post('/cleaner/empty-trash', async (req: Request, res: Response) =
         'Missing, expired or already-used confirmToken — POST /api/cleaner/empty-trash with no body first to get a fresh one.'
       );
     }
+    if (emptyTrashInFlight) {
+      throw new AppError(409, 'EMPTY_TRASH_IN_PROGRESS', 'The Bin is already being emptied.');
+    }
+    emptyTrashInFlight = true;
     try {
       const result = await emptyTrash();
       res.json({ emptied: true, ...result });
@@ -256,6 +264,8 @@ cleanerRouter.post('/cleaner/empty-trash', async (req: Request, res: Response) =
         );
       }
       throw new AppError(500, 'EMPTY_TRASH_FAILED', msg);
+    } finally {
+      emptyTrashInFlight = false;
     }
     return;
   }

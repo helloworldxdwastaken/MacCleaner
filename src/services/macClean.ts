@@ -63,7 +63,8 @@ export const CACHE_EXCLUDE = new Set<string>([
   'ru.keepcoder.Telegram', // Telegram
   'org.whispersystems.signal-desktop', // Signal
   'net.whatsapp.WhatsApp', // WhatsApp
-  'com.microsoft.teams', // Microsoft Teams
+  'com.microsoft.teams', // Microsoft Teams (classic)
+  'com.microsoft.teams2', // Microsoft Teams (new)
   'us.zoom.xos', // Zoom
   // License / token / auth caches — clearing forces a re-activation or re-login
   'com.apple.HomeKit', // not a regenerable app cache

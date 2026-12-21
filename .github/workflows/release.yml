@@ -35,10 +35,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Typecheck, build, and run self-check
+        run: npm run typecheck && npm run build && npm run check
+
       - name: Build the installer
-        run: npm run ${{ matrix.script }}
+        run: npm run ${{ matrix.script }} -- --publish never
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # No paid signing certificates configured, so skip code signing.
           # Downloaders will see a one-time "unidentified developer" prompt.
           CSC_IDENTITY_AUTO_DISCOVERY: false
@@ -67,4 +69,5 @@ jobs:
             release/*.dmg
             release/*.exe
             release/*.zip
+            release/*.blockmap
             release/latest*.yml

@@ -43,7 +43,7 @@ function normalizeSchedules(raw: unknown): ScheduleConfig[] {
     const hours = Number(e.intervalHours);
     out.push({
       id: typeof e.id === 'string' && e.id ? e.id : crypto.randomUUID(),
-      path: e.path.trim(),
+      path: e.path,
       intervalHours: Number.isFinite(hours) ? Math.min(720, Math.max(1, Math.round(hours))) : 24,
       thresholdPct: clampOptional(e.thresholdPct, 0, 100000),
       thresholdBytes: clampOptional(e.thresholdBytes, 0, Number.MAX_SAFE_INTEGER),
@@ -66,12 +66,18 @@ function normalizeSettings(raw: unknown): AppSettings {
   return { ignore: normalizeIgnore(r.ignore), schedules: normalizeSchedules(r.schedules) };
 }
 
+let writeVersion = 0;
+
 export async function getSettings(): Promise<AppSettings> {
   if (!cache) {
+    const verBefore = writeVersion;
     const raw = await readJsonFile<Partial<AppSettings>>(SETTINGS_FILE, {});
-    cache = { ignore: normalizeIgnore(raw.ignore), schedules: normalizeSchedules(raw.schedules) };
+    // If a locked write completed while we were reading disk, keep its cache.
+    if (!cache && writeVersion === verBefore) {
+      cache = normalizeSettings(raw);
+    }
   }
-  return cache;
+  return cache!;
 }
 
 /**
@@ -101,6 +107,7 @@ async function persistLocked(mutate: (current: AppSettings, ctx: FileLockContext
       return mutate(normalizeSettings(raw), ctx);
     });
     if (!quarantined) {
+      writeVersion++;
       cache = next; // write persisted (or was deliberately skipped) — cache and disk agree
       return next;
     }

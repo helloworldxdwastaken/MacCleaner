@@ -123,7 +123,15 @@ function waitForScan(scanId: string): Promise<void> {
   return new Promise((resolve) => {
     const check = (): void => {
       const scan = getScan(scanId);
-      if (!scan || scan.status !== 'running' || Date.now() > deadline) {
+      if (!scan || scan.status !== 'running') {
+        resolve();
+        return;
+      }
+      if (Date.now() > deadline) {
+        scan.cancelled = true;
+        scan.status = 'error';
+        scan.error = 'timed out';
+        scan.finishedAt = Date.now();
         resolve();
         return;
       }

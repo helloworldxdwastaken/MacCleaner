@@ -1,7 +1,7 @@
 {
   "name": "maccleaner",
-  "version": "2.4.3",
-  "description": "MacCleaner \u2014 a macOS cleaner suite (Smart Scan, Performance, Maintenance, Uninstaller, Updater, Fan Control) with a GrandPerspective-style disk treemap",
+  "version": "2.4.4",
+  "description": "MacCleaner — a macOS cleaner suite (Smart Scan, Performance, Maintenance, Uninstaller, Updater, Fan Control) with a GrandPerspective-style disk treemap",
   "author": "dronx <info.dronx@gmail.com>",
   "main": "electron/main.js",
   "scripts": {
@@ -89,7 +89,7 @@
             "LSHandlerRank": "Alternate"
           }
         ],
-        "NSAppleEventsUsageDescription": "MacCleaner lists and manages your \u201cOpen at Login\u201d apps via System Events, and moves files to the Trash via Finder."
+        "NSAppleEventsUsageDescription": "MacCleaner lists and manages your “Open at Login” apps via System Events, and moves files to the Trash via Finder."
       }
     },
     "win": {

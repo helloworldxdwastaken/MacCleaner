@@ -238,7 +238,7 @@ async function findDuplicates(scan: ScanResult, job: DuplicateJob): Promise<void
     const hashes = await mapConcurrent(
       bucket,
       HASH_CONCURRENCY,
-      (f) => hashRegularFile(f.path, PARTIAL_BYTES).catch(() => null),
+      (f) => hashRegularFile(f.path, f.size, PARTIAL_BYTES).catch(() => null),
       () => job.cancelled || isTimedOut(job)
     );
     if (job.cancelled) return;
@@ -247,7 +247,7 @@ async function findDuplicates(scan: ScanResult, job: DuplicateJob): Promise<void
     const byPartial = new Map<string, FileNode[]>();
     bucket.forEach((file, i) => {
       const h = hashes[i];
-      if (h == null) return; // unreadable / non-regular / vanished — drop it
+      if (h == null) return; // unreadable / non-regular / vanished / resized — drop it
       digestByNode.set(file, h);
       const group = byPartial.get(h);
       if (group) group.push(file);
@@ -259,8 +259,8 @@ async function findDuplicates(scan: ScanResult, job: DuplicateJob): Promise<void
   }
 
   // Split stage-3 input: files ≤ PARTIAL_BYTES were fully covered by their
-  // stage-2 read, so that digest IS the full hash — reuse it and skip the
-  // second read entirely. Only larger files need a full streaming pass.
+  // stage-2 read (which also verified stat.size === file.size), so that digest
+  // IS the full hash — reuse it and skip the second read entirely.
   const byFull = new Map<string, FileNode[]>();
   const stage3Groups: FileNode[][] = [];
   for (const group of partialGroups) {
@@ -287,7 +287,7 @@ async function findDuplicates(scan: ScanResult, job: DuplicateJob): Promise<void
     const hashes = await mapConcurrent(
       group,
       HASH_CONCURRENCY,
-      (f) => hashRegularFile(f.path).catch(() => null),
+      (f) => hashRegularFile(f.path, f.size).catch(() => null),
       () => job.cancelled || isTimedOut(job)
     );
     if (job.cancelled) return;
@@ -309,26 +309,18 @@ async function findDuplicates(scan: ScanResult, job: DuplicateJob): Promise<void
     const hash = key.slice(key.indexOf(':') + 1);
 
     // Hardlink / APFS-clone awareness — "list all paths, count by distinct
-    // inode". Entries sharing an inode are the SAME physical bytes on disk,
-    // so `count` and `reclaimable` are computed over DISTINCT inodes only
-    // (size × (distinct − 1)); but EVERY path stays listed so the user can
-    // trash any/all copies — the earlier one-representative-per-inode view
-    // hid sibling links, which kept inodes alive after a keep-one trash and
-    // made the advertised bytes unreachable. `sharedInode` flags groups where
-    // ≥2 paths share one inode: trashing all paths of that inode still frees
-    // nothing until the group's other inodes go (the UI surfaces this).
-    // Scans without inode data (older scans) fall back to per-path counting
-    // (the pre-inode behavior) — partial inode data falls back too, since a
-    // mixed set can't be trusted to partition physical copies. A group with
-    // a single distinct inode has zero keep-one reclaimable bytes and is
-    // dropped, as before.
-    const allHaveIno = files.every((f) => typeof f.ino === 'number');
+    // (dev, ino)". Entries sharing the same device + positive inode are the
+    // SAME physical bytes on disk. Filesystems that report ino === 0 (FAT32,
+    // exFAT, SMB, some FUSE mounts) or scans missing inode data fall back to
+    // per-path counting so genuine duplicates are never dropped.
+    const allHaveIno = files.every((f) => typeof f.ino === 'number' && f.ino > 0);
     let distinctInodes: number;
     let sharedInode: boolean;
     if (allHaveIno) {
-      const pathsPerIno = new Map<number, number>();
+      const pathsPerIno = new Map<string, number>();
       for (const f of files) {
-        pathsPerIno.set(f.ino!, (pathsPerIno.get(f.ino!) ?? 0) + 1);
+        const inoKey = `${f.dev ?? 0}:${f.ino!}`;
+        pathsPerIno.set(inoKey, (pathsPerIno.get(inoKey) ?? 0) + 1);
       }
       distinctInodes = pathsPerIno.size;
       // ≥2 paths share an inode exactly when some inode holds more than one
@@ -376,34 +368,47 @@ function pushInto(map: Map<string, FileNode[]>, key: string, file: FileNode): vo
 
 /**
  * SHA-256 of a file — the whole file, or just the first `limit` bytes — but
- * only for REGULAR files. The scanner records symlinks as leaf nodes (lstat
- * reports the link itself), and hashing one would either hash the tiny link
- * or follow it and report the target's bytes twice; non-regular files (fifos,
- * sockets, devices) must never be opened at all — a fifo would block the
- * worker forever. One lstat per hashed file is the same I/O order as the open
- * the hash performs anyway, so this stays cheap and bounded.
+ * only for REGULAR files whose current size still matches `expectedSize`.
+ * Rejecting resized files prevents a growing file (originally ≤ 64 KiB) from
+ * skipping Stage 3 and being falsely reported as identical to a different file.
  */
-async function hashRegularFile(filePath: string, limit?: number): Promise<string | null> {
+async function hashRegularFile(
+  filePath: string,
+  expectedSize: number,
+  limit?: number
+): Promise<string | null> {
   try {
     const stat = await fsp.lstat(filePath);
     if (!stat.isFile()) return null;
+    if (stat.size !== expectedSize) return null;
     // Evicted iCloud ("dataless") file: has a size but no local blocks. Reading
     // it makes macOS DOWNLOAD it — a duplicate search must never fill the disk.
     if (stat.size > 0 && stat.blocks === 0) return null;
   } catch {
     return null; // vanished between scan and hash
   }
-  return hashFile(filePath, limit);
+  return hashFile(filePath, expectedSize, limit);
 }
 
 /** SHA-256 of a file — the whole file, or just the first `limit` bytes. */
-function hashFile(filePath: string, limit?: number): Promise<string> {
+function hashFile(filePath: string, expectedSize: number, limit?: number): Promise<string | null> {
   return new Promise((resolve, reject) => {
     const hash = createHash('sha256');
+    let bytesRead = 0;
     const stream = createReadStream(filePath, limit ? { start: 0, end: limit - 1 } : {});
     stream.on('error', reject);
-    stream.on('data', (chunk) => hash.update(chunk));
-    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('data', (chunk) => {
+      bytesRead += chunk.length;
+      hash.update(chunk);
+    });
+    stream.on('end', () => {
+      const want = limit ? Math.min(expectedSize, limit) : expectedSize;
+      if (bytesRead !== want) {
+        resolve(null);
+        return;
+      }
+      resolve(hash.digest('hex'));
+    });
   });
 }
 

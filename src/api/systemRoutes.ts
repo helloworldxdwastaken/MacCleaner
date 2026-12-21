@@ -3,6 +3,7 @@ import { promises as fsp } from 'fs';
 import os from 'os';
 import path from 'path';
 import { guardQueryPath } from '../middleware/pathGuard';
+import { sanitizePath } from '../utils/pathSanitizer';
 import { AppError } from '../middleware/errorHandler';
 import { diskUsage } from '../services/diskUsage';
 import { getSystemStats } from '../services/systemStats';
@@ -63,7 +64,8 @@ systemRouter.get('/system/stats', async (_req: Request, res: Response) => {
  * Defaults to the home directory when no path is given.
  */
 systemRouter.get('/fs/list', guardQueryPath('path'), async (req: Request, res: Response) => {
-  const target = (req.query.path as string | undefined) ?? os.homedir();
+  const rawTarget = (req.query.path as string | undefined) ?? os.homedir();
+  const target = sanitizePath(await fsp.realpath(rawTarget));
 
   const stat = await fsp.stat(target); // ENOENT/EACCES -> errorHandler
   if (!stat.isDirectory()) {

@@ -66,7 +66,7 @@ maintenanceRouter.get('/maintenance/app-icon', guardQueryPath('path'), async (re
   if (!appPath) { res.status(400).end(); return; }
   try {
     const png = await getAppIconPng(appPath);
-    res.type('png').set('Cache-Control', 'public, max-age=3600').send(png);
+    res.type('png').set('Cache-Control', 'private, no-store').send(png);
   } catch {
     res.status(404).end(); // frontend falls back to a letter tile
   }
@@ -99,8 +99,8 @@ maintenanceRouter.get('/maintenance/login-items', async (req: Request, res: Resp
  */
 maintenanceRouter.post('/maintenance/login-items', guardBodyPath, async (req: Request, res: Response) => {
   requireMac();
-  const { name, path, enabled } = (req.body ?? {}) as { name?: string; path?: string; enabled?: boolean };
-  if (!name || !path) {
+  const { name, path, enabled } = (req.body ?? {}) as { name?: unknown; path?: unknown; enabled?: boolean };
+  if (typeof name !== 'string' || !name.trim() || typeof path !== 'string' || !path) {
     throw new AppError(400, 'LOGIN_ITEM_INVALID', 'name and path are required');
   }
   try {
@@ -145,6 +145,7 @@ maintenanceRouter.post('/maintenance/launch-agents', guardBodyPath, async (req: 
     await setLaunchAgentEnabled(agentPath, enabled !== false);
     res.json({ ok: true });
   } catch (err) {
+    if (err instanceof AppError) throw err;
     throw new AppError(500, 'LAUNCH_AGENT_FAILED', err instanceof Error ? err.message : String(err));
   }
 });

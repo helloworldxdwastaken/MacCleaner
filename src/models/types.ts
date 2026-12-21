@@ -31,6 +31,8 @@ export interface FileNode {
    * inode, and on nodes persisted by older versions.
    */
   ino?: number;
+  /** Device ID from lstat (paired with `ino` so cross-device inodes never collide). */
+  dev?: number;
 }
 
 export type ScanStatus = 'running' | 'complete' | 'error';

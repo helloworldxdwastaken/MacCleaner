@@ -3,16 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<link rel="icon" type="image/png" href="/assets/favicon-32.png">
 <title>MacCleaner — Live stats</title>
 <style>
 /* Menu-bar panel: one glance at the Mac's state + the three things people open
    the app for. Served at /panel (token injected like /); shown by the tray. */
-:root { --t1: rgba(255,255,255,.95); --t2: rgba(255,255,255,.62); --t3: rgba(255,255,255,.38);
+:root { --t1: rgba(255,255,255,.95); --t2: rgba(255,255,255,.62);
   --line: rgba(255,255,255,.10); --card: rgba(255,255,255,.07); --mint: #2BDA8E; --warn: #FFD966; --hot: #FFA39B; }
 * { box-sizing: border-box; margin: 0; }
 html, body { height: 100%; }
 body { font: 12px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; color: var(--t1);
-  background: linear-gradient(160deg, #173a3a 0%, #14223f 55%, #2a1740 100%); padding: 14px; overflow: hidden;
+  background: linear-gradient(160deg, #173a3a 0%, #14223f 55%, #2a1740 100%); padding: 14px; overflow-x: hidden; overflow-y: auto;
   -webkit-user-select: none; user-select: none; cursor: default; }
 .head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
 .head img { width: 30px; height: 30px; flex: none; }
@@ -47,6 +48,7 @@ button { font: inherit; color: #fff; border: 1px solid var(--line); background: 
 button:hover { background: rgba(255,255,255,.14); }
 button:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
 .tip button, .foot .main { background: #2BD98F; border-color: transparent; font-weight: 650; color: #0b0d14; }
+.tip button:hover, .foot .main:hover { background: #3ce59d; }
 .tip button { flex: none; }
 .foot { display: flex; gap: 8px; }
 .foot .main { flex: 1; }
@@ -96,6 +98,7 @@ button:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
     return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m`;
   }
   let busy = false;
+  let slowBusy = false;
   async function fast() {
     if (busy) return; // a slow Mac must not stack polls
     busy = true;
@@ -104,13 +107,18 @@ button:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
   async function fastInner() {
     const [s, f] = await Promise.all([api('/api/system/stats'), api('/api/fans/status')]);
     if (s) {
-      ring('cpu', s.cpuPercent / 100, Math.round(s.cpuPercent) + '%');
+      if (typeof s.cpuPercent === 'number' && Number.isFinite(s.cpuPercent)) {
+        ring('cpu', s.cpuPercent / 100, Math.round(s.cpuPercent) + '%');
+      }
       $('cpuS').textContent = s.chip || '';
-      if (s.memory) {
-        ring('mem', s.memory.usedBytes / s.memory.totalBytes, Math.round((s.memory.usedBytes / s.memory.totalBytes) * 100) + '%');
+      if (s.memory && s.memory.totalBytes > 0) {
+        const ratio = s.memory.usedBytes / s.memory.totalBytes;
+        ring('mem', ratio, Math.round(ratio * 100) + '%');
         $('memS').textContent = `${gb(s.memory.usedBytes)} of ${gb(s.memory.totalBytes)}`;
       }
-      $('up').textContent = uptime(s.uptimeSeconds);
+      if (typeof s.uptimeSeconds === 'number' && Number.isFinite(s.uptimeSeconds)) {
+        $('up').textContent = uptime(s.uptimeSeconds);
+      }
       $('bat').textContent = s.battery ? `${s.battery.percent}%${s.battery.charging ? ' · charging' : ''}` : 'No battery';
     }
     if (f && f.temps && f.temps.hottest) {
@@ -125,8 +133,13 @@ button:focus-visible { outline: 2px solid var(--mint); outline-offset: 1px; }
     }
   }
   async function slow() {
+    if (slowBusy) return;
+    slowBusy = true;
+    try { await slowInner(); } finally { slowBusy = false; }
+  }
+  async function slowInner() {
     const [sys, h] = await Promise.all([api('/api/system'), api('/api/maintenance/health')]);
-    if (sys && sys.totalDisk) {
+    if (sys && sys.totalDisk > 0) {
       const used = sys.totalDisk - sys.freeDisk;
       ring('dsk', used / sys.totalDisk, Math.round((used / sys.totalDisk) * 100) + '%');
       $('dskS').textContent = `${gb(sys.freeDisk)} free`;

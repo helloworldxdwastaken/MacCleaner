@@ -3,6 +3,21 @@ import { promises as fsp } from 'fs';
 import os from 'os';
 import path from 'path';
 import { CleanResult } from '../models/types';
+import { isInside } from '../utils/pathSanitizer';
+
+/** Remove duplicate paths and children already covered by an ancestor in `paths`. */
+function dedupeOverlappingPaths(paths: string[]): string[] {
+  const unique = [...new Set(paths)];
+  // Sort shortest first so ancestors are kept ahead of their descendants.
+  unique.sort((a, b) => a.length - b.length);
+  const kept: string[] = [];
+  for (const p of unique) {
+    if (!kept.some((ancestor) => isInside(ancestor, p))) {
+      kept.push(p);
+    }
+  }
+  return kept;
+}
 
 /**
  * Cleaner — moves files to the system trash and opens paths in the OS.
@@ -102,18 +117,19 @@ async function trashOne(p: string): Promise<void> {
 
 /** Move every path to the system trash; per-path failures don't abort the batch. */
 export async function moveToTrash(paths: string[]): Promise<CleanResult> {
+  const uniquePaths = dedupeOverlappingPaths(paths);
   // macOS: batch into a single Finder `delete {…}` per chunk so clearing a
   // cache folder with hundreds of subfolders doesn't fire hundreds of slow
   // osascript round-trips (which makes the UI look frozen). Falls back to
   // per-path on a batch failure so one bad item never sinks the whole batch.
-  if (process.platform === 'darwin') return moveToTrashDarwin(paths);
+  if (process.platform === 'darwin') return moveToTrashDarwin(uniquePaths);
 
   const deleted: string[] = [];
   const failed: { path: string; reason: string }[] = [];
   const freedBytes: Record<string, number> = {};
 
   // Sequential on purpose: parallel powershell/gio invocations are flaky.
-  for (const p of paths) {
+  for (const p of uniquePaths) {
     // Measure BEFORE trashing so the number reflects what's actually removed.
     const size = await measureSize(p);
     try {
@@ -350,9 +366,16 @@ export async function openPath(p: string, reveal = false): Promise<void> {
           /* explorer returns nonzero exit codes even on success */
         });
       } else {
-        // `start` is a cmd builtin; empty title arg guards paths with spaces.
-        await run('cmd.exe', ['/c', 'start', '', p]).catch(() => {
-          /* same quirk as explorer */
+        // Never invoke cmd.exe /c start: filenames with &, ^, %, or () would
+        // be parsed by cmd.exe as shell metacharacters. Passing the target via
+        // an env var to PowerShell Start-Process avoids all shell parsing.
+        await new Promise<void>((resolve) => {
+          execFile(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process -FilePath ([string]$env:TREEMAP_OPEN_TARGET)'],
+            { timeout: 15000, windowsHide: true, env: { ...process.env, TREEMAP_OPEN_TARGET: p } },
+            () => resolve()
+          );
         });
       }
       return;

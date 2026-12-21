@@ -1,3 +1,4 @@
+import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { FileNode, CleanupSuggestionGroup, CleanupSuggestionItem } from '../models/types';
@@ -10,7 +11,7 @@ import { CompiledIgnore, matchesAny } from '../utils/glob';
  *
  * Two kinds of rules:
  *  - name rules: directory/file basenames (node_modules, .DS_Store, …)
- *  - path rules: absolute OS-specific locations (browser caches, Xcode, …)
+ *  - path rules: absolute OS-specific locations (Xcode, package-manager caches, …)
  *
  * A directory claimed by a rule is reported once and not descended into, so
  * a nested node_modules never produces overlapping suggestions.
@@ -76,8 +77,15 @@ const NAME_RULES: NameRule[] = [
     title: 'Tool caches',
     description: 'Caches left by dev tools — rebuilt automatically when needed',
     type: 'dir',
-    names: new Set(['__pycache__', '.pytest_cache', '.mypy_cache', '.gradle', '.turbo', '.parcel-cache', '.eslintcache']),
+    names: new Set(['__pycache__', '.pytest_cache', '.mypy_cache', '.gradle', '.turbo', '.parcel-cache']),
     genericNames: new Set(['coverage']),
+  },
+  {
+    id: 'tool-cache-files',
+    title: 'Tool caches',
+    description: 'Caches left by dev tools — rebuilt automatically when needed',
+    type: 'file',
+    names: new Set(['.eslintcache']),
   },
   {
     id: 'python-envs',
@@ -96,25 +104,25 @@ const NAME_RULES: NameRule[] = [
   },
 ];
 
-/** Absolute, OS-specific cache locations (matched as path prefixes). */
-function pathRules(): { id: string; title: string; description: string; prefixes: string[] }[] {
-  const home = os.homedir();
+function resolvedHomeDir(): string {
+  const raw = os.homedir();
+  try {
+    return fs.realpathSync(raw);
+  } catch {
+    return path.resolve(raw);
+  }
+}
+
+/** Absolute, OS-specific cache locations (matched as path prefixes).
+ *  Browser caches are intentionally NOT offered here: they require live
+ *  running-browser guards and contents-only clearing (handled by Privacy /
+ *  Smart Scan on macOS). Windows %LOCALAPPDATA%\Temp is also excluded because
+ *  trashing the live Temp root itself breaks active processes and installers. */
+function pathRules(home: string): { id: string; title: string; description: string; prefixes: string[] }[] {
   const j = (...parts: string[]) => path.join(...parts);
 
   if (process.platform === 'darwin') {
     return [
-      {
-        id: 'browser-caches',
-        title: 'Browser caches',
-        description: 'Chrome / Safari / Firefox caches — pages reload a bit slower once',
-        prefixes: [
-          j(home, 'Library', 'Caches', 'Google', 'Chrome'),
-
-          j(home, 'Library', 'Caches', 'Firefox'),
-          j(home, 'Library', 'Caches', 'Chromium'),
-          j(home, 'Library', 'Caches', 'company.thebrowser.Browser'),
-        ],
-      },
       {
         id: 'dev-caches',
         title: 'Developer caches',
@@ -135,16 +143,6 @@ function pathRules(): { id: string; title: string; description: string; prefixes
     const local = process.env.LOCALAPPDATA || j(home, 'AppData', 'Local');
     return [
       {
-        id: 'browser-caches',
-        title: 'Browser caches',
-        description: 'Chrome / Edge / Firefox caches — pages reload a bit slower once',
-        prefixes: [
-          j(local, 'Google', 'Chrome', 'User Data', 'Default', 'Cache'),
-          j(local, 'Microsoft', 'Edge', 'User Data', 'Default', 'Cache'),
-          j(local, 'Mozilla', 'Firefox', 'Profiles'),
-        ],
-      },
-      {
         id: 'dev-caches',
         title: 'Developer caches',
         description: 'Package-manager and tool caches — rebuilt when next used',
@@ -153,22 +151,11 @@ function pathRules(): { id: string; title: string; description: string; prefixes
           j(local, 'Yarn', 'Cache'),
           j(local, 'pip', 'cache'),
           j(local, 'NuGet', 'Cache'),
-          j(local, 'Temp'),
         ],
       },
     ];
   }
   return [
-    {
-      id: 'browser-caches',
-      title: 'Browser caches',
-      description: 'Chrome / Firefox caches — pages reload a bit slower once',
-      prefixes: [
-        j(home, '.cache', 'google-chrome'),
-        j(home, '.cache', 'chromium'),
-        j(home, '.cache', 'mozilla'),
-      ],
-    },
     {
       id: 'dev-caches',
       title: 'Developer caches',
@@ -187,9 +174,10 @@ function samePath(a: string, b: string): boolean {
 }
 
 export function collectCleanupSuggestions(root: FileNode, ignore: CompiledIgnore[]): CleanupSuggestionGroup[] {
-  const downloadsDir = path.join(os.homedir(), 'Downloads');
+  const home = resolvedHomeDir();
+  const downloadsDir = path.join(home, 'Downloads');
   const oldDownloadCutoff = Date.now() - OLD_DOWNLOAD_DAYS * 86_400_000;
-  const prefixRules = pathRules();
+  const prefixRules = pathRules(home);
 
   const groups = new Map<string, CleanupSuggestionGroup>();
   const add = (id: string, title: string, description: string, node: FileNode): void => {
@@ -227,7 +215,7 @@ export function collectCleanupSuggestions(root: FileNode, ignore: CompiledIgnore
         const generic = !!nameRule && !nameRule.names.has(lower);
         // ~/.gradle is the user's Gradle HOME (gradle.properties: credentials,
         // signing config) — only project-level .gradle dirs are disposable.
-        const gradleHome = lower === '.gradle' && samePath(node.path, os.homedir());
+        const gradleHome = lower === '.gradle' && (samePath(node.path, home) || samePath(node.path, os.homedir()));
         if (nameRule && !gradleHome && child.size > 0 && !(generic && !hasBuildEvidence(node.children))) {
           add(nameRule.id, nameRule.title, nameRule.description, child);
           continue; // claimed — don't descend
@@ -244,7 +232,8 @@ export function collectCleanupSuggestions(root: FileNode, ignore: CompiledIgnore
       const lower = child.name.toLowerCase();
       const fileRule = NAME_RULES.find((r) => r.type === 'file' && r.names.has(lower));
       if (fileRule) {
-        add(fileRule.id, fileRule.title, fileRule.description, child);
+        const groupId = fileRule.id === 'tool-cache-files' ? 'tool-caches' : fileRule.id;
+        add(groupId, fileRule.title, fileRule.description, child);
         continue;
       }
       if (

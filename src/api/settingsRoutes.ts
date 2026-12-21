@@ -30,6 +30,9 @@ settingsRouter.put('/settings', async (req: Request, res: Response) => {
   if (body.ignore === undefined && body.schedules === undefined) {
     throw new AppError(400, 'NOTHING_TO_UPDATE', 'Body must include "ignore" and/or "schedules"');
   }
+  if (body.ignore !== undefined && !Array.isArray(body.ignore)) {
+    throw new AppError(400, 'BAD_IGNORE', '"ignore" must be an array of pattern strings');
+  }
   if (body.schedules !== undefined) {
     if (!Array.isArray(body.schedules)) {
       throw new AppError(400, 'BAD_SCHEDULES', '"schedules" must be an array');

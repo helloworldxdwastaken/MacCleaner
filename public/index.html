@@ -134,8 +134,8 @@ body {
   font-size: 14px;
   color: var(--text-1);
   background: var(--canvas-base);
-  min-width: 1024px;
-  overflow-x: auto;
+  min-width: 0;
+  overflow-x: hidden;
   overflow-y: scroll; /* always reserve the scrollbar so header/controls never shift between views */
   scrollbar-gutter: stable;
   -webkit-font-smoothing: antialiased;
@@ -544,8 +544,10 @@ main { padding: 16px 28px 48px; max-width: 1680px; margin: 0 0 0 242px; position
 
 #selectionBar { position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%) translateY(96px);
   display: flex; align-items: center; gap: 14px; padding: 11px 18px; z-index: 60;
-  transition: transform var(--dur-3) var(--ease); font-size: 13px; }
-#selectionBar.visible { transform: translateX(-50%) translateY(0); }
+  visibility: hidden; pointer-events: none;
+  transition: transform var(--dur-3) var(--ease), visibility 0s linear var(--dur-3); font-size: 13px; }
+#selectionBar.visible { transform: translateX(-50%) translateY(0); visibility: visible; pointer-events: auto;
+  transition: transform var(--dur-3) var(--ease), visibility 0s linear 0s; }
 
 /* ── Modals ── */
 .modal-backdrop { position: fixed; inset: 0; background: var(--scrim); z-index: 100;
@@ -1012,7 +1014,7 @@ body::before {
 }
 
 /* ── Type ── */
-h1, h2, .lo-title, .ring-label b, .stat-tile .v, .ds-tile .ds-val, .sensor .s-val, .fc-cta-main, .fan-rpm {
+h1, h2, .lo-title, .ring-label b, .stat-tile .v, .ds-tile .ds-val, .sensor .s-val, .fc-cta-main, .fan-card .fc-rpm b {
   font-family: var(--font-round);
 }
 .card h2 { font-size: 14px; font-weight: 650; letter-spacing: -0.1px; margin-bottom: 12px;
@@ -1108,6 +1110,7 @@ select option { background: #171a24; color: #fff; }
 .seg button { border-radius: 7px; }
 .seg button[aria-selected="true"] { background: var(--sec); color: var(--ink); font-weight: 650; box-shadow: none; }
 .switch input:checked + .track { background: var(--sec); }
+.switch input:focus-visible + .track { outline: 2px solid var(--sec); outline-offset: 2px; }
 a, .fc-list-actions button, .mnt-elevate { color: var(--sec); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
 :focus-visible { outline: 2px solid var(--sec); outline-offset: 2px; }
 
@@ -1138,11 +1141,11 @@ a, .fc-list-actions button, .mnt-elevate { color: var(--sec); font-weight: 600; 
 #updBody { background: var(--panel); border: 1px solid var(--panel-line); border-radius: var(--r-lg); padding: 8px 18px; }
 #updBody:empty { display: none; }
 .upd-head-brew { margin-top: 8px; }
-.mnt-btm-badge, .fan-mode, .s-hot, .badge { text-transform: none; letter-spacing: 0; }
+.mnt-btm-badge, .mode-chip, .sensor .s-badge, .badge { text-transform: none; letter-spacing: 0; }
 .mnt-text, .upd-row .meta, .app-row .meta { min-width: 0; }
 .mnt-text > b, .mnt-text > span { overflow-wrap: anywhere; }
 .mnt-scroll, .apps-list, .fc-rows, .clean-list, .browse-list { overscroll-behavior: auto; scrollbar-gutter: stable; }
-.app-row[aria-selected="true"], .app-row.selected { background: color-mix(in srgb, var(--sec) 18%, transparent); }
+.app-row[aria-selected="true"], .app-row[aria-pressed="true"], .app-row.selected { background: color-mix(in srgb, var(--sec) 18%, transparent); }
 .upd-degraded { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; margin: 0 0 12px;
   border-radius: var(--r-sm); background: rgba(255,217,102,0.13); border: 1px solid rgba(255,217,102,0.34); font-size: 12.5px; }
 .upd-degraded .ic { flex: none; margin-top: 1px; color: var(--warn); }
@@ -1218,9 +1221,19 @@ input[type="text"]:focus-visible, input[type="number"]:focus-visible, select:foc
 .modal { background: #171a24; border: 1px solid var(--hairline-2); border-radius: var(--r-lg); color: var(--text-1); box-shadow: 0 30px 80px rgba(0,0,0,0.55); }
 #ctxMenu, #tooltip, .toast { background: #1d2130; border: 1px solid var(--hairline-2); color: var(--text-1); }
 
+@media (max-width: 1040px) {
+  .sidebar { width: 204px; }
+  main { margin-left: 204px; padding: 18px 20px 44px; }
+  .dm-toolbar { flex-wrap: wrap; }
+  .page-hero { column-gap: 12px; }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   body::before { transition: background 0s; }
 }
+
+/* Guarantee the HTML `hidden` attribute always beats component display rules. */
+[hidden] { display: none !important; }
 
 </style>
 </head>
@@ -1616,7 +1629,7 @@ input[type="text"]:focus-visible, input[type="number"]:focus-visible, select:foc
           <div class="card glass" id="rulesCard">
             <div class="rules-head">
               <span class="rh-title" data-i18n="autoRules">Auto rules</span>
-              <label class="switch"><input type="checkbox" id="rulesMaster"><span class="track"></span></label>
+              <label class="switch"><input type="checkbox" id="rulesMaster" aria-label="Enable auto rules"><span class="track"></span></label>
             </div>
             <div class="muted" style="margin:-2px 0 8px;" data-i18n="autoRulesDesc">Raise fan speed automatically when a sensor crosses a threshold.</div>
             <div id="rulesList" class="rules-disabled"></div>
@@ -1801,16 +1814,18 @@ input[type="text"]:focus-visible, input[type="number"]:focus-visible, select:foc
     </div>
     <div class="modal-body prefs-body">
       <nav class="prefs-rail" role="tablist" aria-label="Preferences">
-        <button class="prefs-tab" data-ptab="general" aria-selected="true"><span data-icon="cog"></span><span data-i18n="general">General</span></button>
-        <button class="prefs-tab" data-ptab="scheduler" aria-selected="false"><span data-icon="calendar"></span><span data-i18n="scheduler">Scheduler</span></button>
-        <button class="prefs-tab" data-ptab="ignore" aria-selected="false"><span data-icon="ban"></span><span data-i18n="ignoreList">Ignore List</span></button>
+        <button class="prefs-tab" role="tab" data-ptab="general" aria-selected="true"><span data-icon="cog"></span><span data-i18n="general">General</span></button>
+        <button class="prefs-tab" role="tab" data-ptab="scheduler" aria-selected="false"><span data-icon="calendar"></span><span data-i18n="scheduler">Scheduler</span></button>
+        <button class="prefs-tab" role="tab" data-ptab="ignore" aria-selected="false"><span data-icon="ban"></span><span data-i18n="ignoreList">Ignore List</span></button>
       </nav>
       <div class="prefs-content">
         <div class="prefs-pane" data-pane="general">
-          <div class="set-h"><span data-icon="refresh"></span><span data-i18n="swUpdates">Software updates</span></div>
-          <div class="mnt-row" id="swUpdatesRow" hidden>
-            <div class="mnt-text"><b data-i18n="swUpdates">Software updates</b><span data-i18n="swUpdatesDesc">Fetch updates automatically from GitHub. You get a notification to download and install, then restart to update.</span></div>
-            <label class="switch"><input type="checkbox" id="swUpdatesToggle" checked><span class="track"></span></label>
+          <div id="swUpdatesSection" hidden>
+            <div class="set-h"><span data-icon="refresh"></span><span data-i18n="swUpdates">Software updates</span></div>
+            <div class="mnt-row" id="swUpdatesRow" hidden>
+              <div class="mnt-text"><b data-i18n="swUpdates">Software updates</b><span data-i18n="swUpdatesDesc">Fetch updates automatically from GitHub. You get a notification to download and install, then restart to update.</span></div>
+              <label class="switch"><input type="checkbox" id="swUpdatesToggle" aria-label="Software updates" checked><span class="track"></span></label>
+            </div>
           </div>
           <div class="set-h"><span data-icon="globe"></span><span data-i18n="language">Language</span></div>
           <div class="lang-grid" id="langGrid">
@@ -1823,7 +1838,7 @@ input[type="text"]:focus-visible, input[type="number"]:focus-visible, select:foc
         </div>
         <div class="prefs-pane" data-pane="scheduler" hidden>
           <div class="set-h"><span data-icon="calendar"></span><span data-i18n="scheduledScans">Scheduled scans</span></div>
-          <div class="muted" style="margin-bottom:10px;">MacCleaner re-scans these folders on a schedule while the app is running, and alerts you when a folder grows past your threshold since the previous scan. Every run is also saved to Trends.</div>
+          <div class="muted" style="margin-bottom:10px;">MacCleaner re-scans these folders on a schedule while the app is running, and alerts you when a folder grows past your threshold since the previous scan.</div>
           <div id="schedList"></div>
           <button class="btn" id="schedAddBtn"><span data-icon="plus"></span><span data-i18n="addSchedule">Add scheduled scan</span></button>
         </div>
@@ -2038,7 +2053,7 @@ const STRINGS = {
     fdaOpen:'Open Settings', fdaOpenedToast:'System Settings opened — add MacCleaner under Full Disk Access, then return here.',
     browserCaches:'Browser caches', browserCachesSub:'Old site data and cached files, moved to the Trash — recoverable until you empty it.',
     noBrowsersFound:'No supported browsers found.', notInstalled:'not installed', quitBrowserFirst:'quit the browser first', needsFda:'needs Full Disk Access', cleanWord:'Clean',
-    sensorsLoading:'Reading sensors…', dupNeedsScan:'Scan a folder in Disk Map first to look for duplicates.', openDiskMap:'Open Disk Map',
+    sensorsLoading:'Reading sensors…', duplicates:'Duplicates', moveToTrash:'Move to Trash', dupNeedsScan:'Scan a folder in Disk Map first to look for duplicates.', openDiskMap:'Open Disk Map',
     // Updater
     updUpToDate:"Everything's up to date.", updUpdate:'Update', updUpdating:'Updating…', updUpdated:'Updated', updInTerminal:'In Terminal', updApps:'Apps', updHomebrew:'Homebrew', updAvailable:'update available', updAvailablePlural:'updates available', updOnlyMac:'The Updater is available on macOS only.', updCheckFailed:'Could not check for updates', updConfirmTitle:'Update this app?', updConfirmUncertain:'This update may not be exact:', updConfirmProceed:'Update anyway', updCancel:'Cancel',
     // Maintenance / launch agents / DNS
@@ -2070,7 +2085,7 @@ const STRINGS = {
     privacy:'Privacidad', security:'Seguridad',
     privacyAccess:'Acceso al sistema', fdaTitle:'Acceso total al disco', fdaChecking:'Comprobando…',
     fdaGranted:'Concedido: se pueden leer las cachés protegidas y la Papelera.', fdaMissing:'Sin conceder: las cachés de Safari y la Papelera permanecen ocultas.',
-    fdaOk:'Concedido', fdaNo:'Sin concedir',
+    fdaOk:'Concedido', fdaNo:'Sin conceder',
     fdaOpen:'Abrir Ajustes', fdaOpenedToast:'Ajustes abierto: añade MacCleaner en Acceso total al disco y vuelve.',
     browserCaches:'Cachés de navegadores', browserCachesSub:'Datos antiguos de sitios y archivos en caché, a la Papelera: recuperables hasta vaciarla.',
     noBrowsersFound:'No se han encontrado navegadores compatibles.', notInstalled:'no instalado', quitBrowserFirst:'cierra primero el navegador', needsFda:'necesita Acceso total al disco', cleanWord:'Limpiar',
@@ -2247,7 +2262,7 @@ function applyLang(lang, announce) {
   if (state.privacyFdaShown) loadPrivacyFda(); // re-translate the live FDA line
   if (state.view === 'dashboard' && typeof loadDashHealth === 'function') loadDashHealth();
   // Re-render the live Smart Scan copy if it's showing.
-  if (state.view === 'fastclean' && typeof resetFc === 'function' && !state.fastclean.cleaning) {
+  if (state.view === 'fastclean' && typeof resetFc === 'function' && !state.fastclean.cleaning && state.fastclean.phase !== 'unsupported') {
     $('fcSub').textContent = STRINGS[state.lang] && STRINGS[state.lang].ssSub ? STRINGS[state.lang].ssSub : ($('fcSub').dataset.en || $('fcSub').textContent);
   }
   // Fans view carries dynamically-rendered strings — re-render on language change.
@@ -2304,13 +2319,13 @@ const state = {
   grid: { path: null, sort: 'size', query: '', layout: [], totalH: 0, selection: new Set(), anchor: null, rangeStart: 0, rangeEnd: -1 },
   donut: { segs: [], hover: -1, animated: false },
   dup: { loadedFor: null, status: 'idle', groups: [], groupCount: 0, totalReclaimable: 0, selection: new Set(), pollTimer: 0 },
-  fastclean: { loaded: false, cacheScanId: null, trashScanId: null, cachePaths: [], cacheSize: 0, binSize: 0, exclude: [], cleaning: false,
+  fastclean: { loaded: false, cacheScanId: null, trashScanId: null, cachePaths: [], cacheSize: 0, binSize: 0, binLoaded: false, exclude: [], cleaning: false,
     phase: 'scan', hasPlan: false, planEntries: [], entrySizes: {}, selected: new Set(), binSelected: false,
     confirming: false, loadId: 0, planLoadedAt: 0 },
   apps: { loaded: false, items: [], selected: null, leftovers: null, sel: new Set() },
   updater: {},
   fans: { status: null, helperState: null, poll: 0, pollMs: 0, boostPct: 0,
-          customPct: {}, rules: null, ok: true, boostTimer: 0, customTimer: 0, rendered: false, viewMode: null, renderSig: null },
+          customPct: {}, rules: null, ok: true, boostTimer: 0, customTimers: {}, rendered: false, viewMode: null, renderSig: null },
   lang: 'en',
 };
 
@@ -2405,11 +2420,13 @@ $('dmRescanBtn').addEventListener('click', () => {
 function renderDuplicatesGate() {
   if (state.scanId && state.root) { loadDuplicates(); return; }
   $('dupSummary').textContent = '';
+  $('dupAutoBtn').disabled = true;
+  $('dupTrashBtn').disabled = true;
   $('dupBody').innerHTML = `<div class="page-hero" style="min-height:42vh;justify-content:center;">
     <img class="hi" src="/assets/icon-duplicates-256.png" alt="" width="170" height="170">
-    <h1 data-i18n="duplicates">Duplicates</h1>
-    <p class="ph-sub">${escapeHtml(t('dupNeedsScan'))}</p>
-    <button class="btn btn-primary" id="dupGoScan" style="margin-top:8px;">${icon('treemap', 15)}${escapeHtml(t('openDiskMap'))}</button></div>`;
+    <h1 data-i18n="duplicates">${escapeHtml(t('duplicates'))}</h1>
+    <p class="ph-sub" data-i18n="dupNeedsScan">${escapeHtml(t('dupNeedsScan'))}</p>
+    <button class="btn btn-primary" id="dupGoScan" style="margin-top:8px;">${icon('treemap', 15)}<span data-i18n="openDiskMap">${escapeHtml(t('openDiskMap'))}</span></button></div>`;
   $('dupBody').querySelector('#dupGoScan').addEventListener('click', () => switchView('treemap'));
 }
 
@@ -2457,6 +2474,7 @@ function renderPermRows(host, withFda) {
   rows.forEach(p => paint(p.id, permOk(p.id) ? 'ok' : 'idle'));
   const refresh = async () => {
     if (!host.isConnected || host.offsetParent === null) { clearInterval(permPoll); permPoll = 0; return; }
+    if (document.hidden) return;
     const [fda, fan] = await Promise.all([
       withFda ? api('/api/privacy/status').catch(() => null) : null,
       api('/api/fans/status').catch(() => null),
@@ -2530,6 +2548,7 @@ async function loadPrivacyFda() {
     // Status unknown — still surface the pill and the escape hatch so the user
     // can open System Settings instead of a dead "Checking…" row.
     const pill = $('fdaPill'), txt = $('fdaPillText'), btn = $('fdaOpenBtn');
+    state.privacyFdaShown = true;
     pill.hidden = false;
     pill.classList.add('warn'); pill.classList.remove('ok');
     txt.textContent = t('fdaNo');
@@ -2648,8 +2667,10 @@ async function loadSystem() {
     state.system = sys;
     maybeOnboard();
     if (state.view === 'dashboard') loadDashHealth(); // disk numbers just arrived
-    $('sysHost').textContent = sys.hostname;
-    $('sysPlatform').textContent = ({ darwin:'macOS', win32:'Windows', linux:'Linux' })[sys.platform] || sys.platform;
+    if (!state.stats.data) {
+      $('sysHost').textContent = sys.hostname;
+      $('sysPlatform').textContent = ({ darwin:'macOS', win32:'Windows', linux:'Linux' })[sys.platform] || sys.platform;
+    }
     $('sysTotal').textContent = formatBytes(sys.totalDisk);
     $('sysFree').textContent = formatBytes(sys.freeDisk);
     const used = sys.totalDisk - sys.freeDisk;
@@ -2682,7 +2703,7 @@ function setBar(id, pct, mode) {
   if (pct == null) { v.textContent = '–'; f.style.width = '0%'; return; }
   const p = Math.max(0, Math.min(100, Math.round(pct)));
   f.style.width = Math.max(p > 0 ? 2 : 0, p) + '%';
-  if (mode === 'chg') f.classList.add('chg'); else if (p <= 20) f.classList.add('low');
+  if (mode === 'chg') f.classList.add('chg'); else if (mode === 'bat' && p <= 20) f.classList.add('low');
   if (mode === 'chg') v.classList.add('chg');
   v.textContent = p + '%';
 }
@@ -2697,8 +2718,7 @@ function renderLiveStats(s) {
   const mem = s.memory && s.memory.totalBytes ? (s.memory.usedBytes / s.memory.totalBytes) * 100 : null;
   const bat = s.battery ? s.battery.percent : null;
   const chg = !!(s.battery && s.battery.charging);
-  setBar('plCpu', cpu); setBar('plRam', mem); setBar('plBat', bat, chg ? 'chg' : null);
-  setBar('mpCpu', cpu); setBar('mpRam', mem); setBar('mpBat', bat, chg ? 'chg' : null);
+  setBar('mpCpu', cpu); setBar('mpRam', mem); setBar('mpBat', bat, chg ? 'chg' : 'bat');
   $('mpChip').textContent = [s.modelName, s.chip].filter(Boolean).join(' · ') || '–';
   $('mpUptime').textContent = s.uptimeSeconds != null ? 'up ' + fmtUptime(s.uptimeSeconds) : '–';
 }
@@ -2863,7 +2883,7 @@ async function finishScan(root, durationMs) {
   }
   $('scanStatus').classList.remove('error');
   $('scanStatus').innerHTML = icon('checkCircle', 14) +
-    `<span class="num">Scanned <b>${formatCount(files)}</b> files in ${(durationMs / 1000).toFixed(1)}s — ${formatBytes(root.size)} in ${escapeHtml(root.path)}</span>`;
+    `<span class="num">Scanned <b>${formatCount(files)}</b> ${files === 1 ? 'file' : 'files'} in ${(durationMs / 1000).toFixed(1)}s — ${formatBytes(root.size)} in ${escapeHtml(root.path)}</span>`;
 
   state.dup = { loadedFor: null, status: 'idle', groups: [], groupCount: 0, totalReclaimable: 0, selection: new Set(), pollTimer: 0 };
   try {
@@ -2881,7 +2901,7 @@ async function finishScan(root, durationMs) {
   // Land on the Disk Map result panels with the current layout.
   state.view = 'treemap';
   switchView('treemap');
-  toast(`Scan complete — ${formatBytes(root.size)} across ${formatCount(files)} files`);
+  toast(`Scan complete — ${formatBytes(root.size)} across ${formatCount(files)} ${files === 1 ? 'file' : 'files'}`);
 }
 
 $('scanBtn').addEventListener('click', () => {
@@ -2931,7 +2951,7 @@ function renderBigFolders() {
         <div class="nm" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
         <div class="pth" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</div>
       </div>
-      <span class="cnt muted num" style="white-space:nowrap;">${formatCount(f.fileCount)} files</span>
+      <span class="cnt muted num" style="white-space:nowrap;">${formatCount(f.fileCount)} ${f.fileCount === 1 ? 'file' : 'files'}</span>
       <div class="bar-track"><div class="bar" style="width:${Math.max(4, (f.size / max) * 100)}%;background:${sizeColor(f.size)};"></div></div>
       <span class="size-badge num" style="color:${sizeColor(f.size)};">${formatBytes(f.size)}</span>
     </div>`).join('');
@@ -2965,7 +2985,7 @@ function renderDonut() {
     <div class="li" data-i="${i}">
       <span class="dot" style="background:${s.color}"></span>
       <span class="ext">${s.ext === '(none)' ? 'no ext' : '.' + escapeHtml(s.ext)}</span>
-      <span class="cnt num">${formatCount(s.count)} files · ${(s.pct * 100).toFixed(1)}%</span>
+      <span class="cnt num">${formatCount(s.count)} ${s.count === 1 ? 'file' : 'files'} · ${(s.pct * 100).toFixed(1)}%</span>
       <span class="sz num">${formatBytes(s.totalSize)}</span>
     </div>`).join('');
   legend.querySelectorAll('.li').forEach(li => {
@@ -3109,8 +3129,10 @@ function breadcrumbsFor(path) {
 }
 
 function drawTreemap() {
+  if (state.view !== 'treemap' || state.diskMapLayout !== 'treemap') return;
   const wrap = $('treemapWrap');
   const cssW = wrap.clientWidth - 20;
+  if (cssW <= 0) return;
   const cssH = Math.max(420, window.innerHeight - 300);
   const dpr = window.devicePixelRatio || 1;
   tmCanvas.style.width = cssW + 'px';
@@ -3338,7 +3360,9 @@ window.addEventListener('resize', () => {
     tmResizeRaf = 0;
     drawTreemap();
     clearTimeout(tmResizeDeb);
-    tmResizeDeb = setTimeout(drawTreemap, 120);
+    tmResizeDeb = setTimeout(() => {
+      if (state.view === 'treemap' && state.diskMapLayout === 'treemap') drawTreemap();
+    }, 120);
   });
 });
 
@@ -3657,7 +3681,7 @@ function renderAppsList() {
   if (!a.items.length) { $('appsList').innerHTML = '<p class="muted" style="padding:10px;">No applications found.</p>'; return; }
   if (!items.length) { $('appsList').innerHTML = '<p class="muted" style="padding:10px;">No matching apps.</p>'; return; }
   $('appsList').innerHTML = items.map(app => `
-    <div class="app-row" role="button" tabindex="0" data-path="${escapeHtml(app.path)}" aria-pressed="${app.path === a.selected}">
+    <div class="app-row${app.path === a.selected ? ' selected' : ''}" role="button" tabindex="0" data-path="${escapeHtml(app.path)}" aria-pressed="${app.path === a.selected}">
       ${appTile(app.icon, app.name)}
       <div class="meta"><div class="nm">${escapeHtml(app.name)}</div>
         <div class="sub">${escapeHtml(app.version ? 'v' + app.version : (app.bundleId || ''))}</div></div>
@@ -3701,21 +3725,21 @@ function renderLeftovers() {
         <div class="lo-title">${escapeHtml(app.name)}</div>
         <div class="lo-sub">${app.version ? 'v' + escapeHtml(app.version) + ' · ' : ''}${escapeHtml(app.bundleId || 'no bundle id')}</div>
       </div>
-      <button class="icon-link rev" title="Reveal in Finder" data-reveal="${escapeHtml(app.path)}">${icon('external', 16)}</button>
+      <button class="icon-link rev" title="Reveal in Finder" aria-label="Reveal ${escapeHtml(app.name)} in Finder" data-reveal="${escapeHtml(app.path)}">${icon('external', 16)}</button>
     </div>
     ${warn}
     <div class="lo-row" style="font-weight:600;">
-      <input type="checkbox" id="loApp" ${app.running ? 'disabled' : 'checked'}>
+      <input type="checkbox" id="loApp" aria-label="Select ${escapeHtml(app.name)}.app" ${app.running ? 'disabled' : 'checked'}>
       <div class="meta"><div class="nm">${escapeHtml(app.name)}.app</div><div class="cat">${app.running ? 'Application · quit to remove' : 'Application'}</div></div>
       <span class="sz">${formatBytes(app.size)}</span>
       <span style="width:23px;flex:none;"></span>
     </div>
     ${rows.length ? rows.map((r, i) => `
       <div class="lo-row">
-        <input type="checkbox" class="lo-cb" data-i="${i}" ${r.uncertain ? '' : 'checked'}>
+        <input type="checkbox" class="lo-cb" data-i="${i}" aria-label="Select ${escapeHtml(r.name)}" ${app.running ? 'disabled' : (r.uncertain ? '' : 'checked')}>
         <div class="meta"><div class="nm">${escapeHtml(r.name)}${r.uncertain ? `<span class="lo-uncertain" title="${escapeHtml(t('loUncertainTip'))}">${escapeHtml(t('loUncertain'))}</span>` : ''}</div><div class="cat">${escapeHtml(r.category)}</div></div>
         <span class="sz">${formatBytes(r.size)}</span>
-        <button class="icon-link rev" title="Reveal in Finder" data-reveal="${escapeHtml(r.path)}">${icon('external', 15)}</button>
+        <button class="icon-link rev" title="Reveal in Finder" aria-label="Reveal ${escapeHtml(r.name)} in Finder" data-reveal="${escapeHtml(r.path)}">${icon('external', 15)}</button>
       </div>`).join('') : '<p class="muted" style="padding:10px 4px;">No leftover files found — clean install.</p>'}
     ${rows.some(r => r.uncertain) ? `<p class="muted lo-note">${escapeHtml(t('loUncertainTip'))}</p>` : ''}
     <div class="lo-foot">
@@ -3745,8 +3769,8 @@ function trashApp() {
   const app = data.app;
   const paths = [...state.apps.sel];
   if (!paths.length) return;
-  if (app.running && state.apps.sel.has(app.path)) {
-    toast(`Quit ${app.name} before moving it to the Trash.`, 'error');
+  if (app.running) {
+    toast(`Quit ${app.name} before moving it or its leftovers to the Trash.`, 'error');
     return;
   }
   const sizeHint = new Map(), labels = new Map();
@@ -3761,7 +3785,8 @@ function trashApp() {
       const bytes = typeof result.totalFreedBytes === 'number' && result.totalFreedBytes > 0
         ? result.totalFreedBytes
         : result.deleted.reduce((s, p) => s + (sizeHint.get(p) || 0), 0);
-      recordActivity({ kind: 'uninstall', label: appName, bytes, items: result.deleted.length });
+      const kind = result.deleted.includes(app.path) ? 'uninstall' : 'system-junk';
+      recordActivity({ kind, label: appName, bytes, items: result.deleted.length });
       state.apps.loaded = false; state.apps.selected = null; state.apps.leftovers = null;
       $('appsDetailBody').hidden = true; $('appsDetailEmpty').hidden = false;
       loadApps();
@@ -3873,8 +3898,10 @@ function renderDashSensors(s) {
    installed app, which we can't update programmatically (no invokable handler) —
    so we link out: Mac App Store apps → the App Store updates page, the rest →
    their vendor website (best-effort from the bundle id). Honest, no fake "update". */
+let updLoadId = 0;
 async function loadUpdater() {
   const body = $('updBody');
+  const myLoad = ++updLoadId;
   if (state.system && state.system.platform !== 'darwin') {
     body.innerHTML = `<p class="muted" style="padding:8px 0;">${escapeHtml(t('updOnlyMac'))}</p>`;
     return;
@@ -3882,8 +3909,10 @@ async function loadUpdater() {
   body.innerHTML = progressHtml(t('updChecking'), null) + skeletonRows(5, 44);
   try {
     const data = await api('/api/updater');
+    if (myLoad !== updLoadId) return;
     renderUpdater(data);
   } catch (e) {
+    if (myLoad !== updLoadId) return;
     body.innerHTML = `<p class="muted" style="padding:8px 0;">${escapeHtml(t('updCheckFailed'))}: ${escapeHtml(e.message)}</p>`;
   }
 }
@@ -3900,14 +3929,15 @@ function renderUpdater(data) {
     body.innerHTML = degraded || `<div class="apps-empty" style="min-height:46vh;"><img class="s3d" src="/assets/icon-updater-256.png" alt="" width="60" height="60"><p class="muted">${escapeHtml(t('updUpToDate'))}</p></div>`;
     return;
   }
-  const casks = updates.filter(a => a.update.kind === 'cask');
-  const others = updates.filter(a => a.update.kind !== 'cask');
+  const casks = data.brewAvailable ? updates.filter(a => a.update.kind === 'cask') : [];
+  const others = data.brewAvailable ? updates.filter(a => a.update.kind !== 'cask') : updates;
   const showBrew = !!data.brewAvailable && casks.length > 0;
 
-  const row = (a) => {
+  const row = (a, forceOpen = false) => {
     const sub = `${escapeHtml(a.currentVersion || '?')} → ${escapeHtml(a.update.latestVersion || 'latest')}`;
-    const uncertain = a.update.kind === 'cask' && a.update.uncertain;
-    const attr = a.update.kind === 'cask' ? `data-cask="${escapeHtml(a.update.token)}"${uncertain ? ` data-uncertain="1" data-reason="${escapeHtml(a.update.uncertainReason || '')}"` : ''}`
+    const isCask = !forceOpen && a.update.kind === 'cask';
+    const uncertain = isCask && a.update.uncertain;
+    const attr = isCask ? `data-cask="${escapeHtml(a.update.token)}"${uncertain ? ` data-uncertain="1" data-reason="${escapeHtml(a.update.uncertainReason || '')}"` : ''}`
       : a.update.kind === 'mas' ? `data-mas="${escapeHtml(a.update.id)}"`
       : `data-open="${escapeHtml(a.path)}"`;
     const flag = uncertain ? `<span class="upd-uncertain" title="${escapeHtml(a.update.uncertainReason || '')}">${icon('alert', 13)}</span>` : '';
@@ -3923,12 +3953,12 @@ function renderUpdater(data) {
   // "Apps" group first (never labelled "Other apps").
   if (others.length) {
     parts.push(`<div class="upd-head">${icon('box', 14)}${escapeHtml(t('updApps'))} · ${others.length} ${escapeHtml(others.length === 1 ? t('updAvailable') : t('updAvailablePlural'))}</div>`);
-    parts.push(others.map(row).join(''));
+    parts.push(others.map(a => row(a, !data.brewAvailable)).join(''));
   }
   // Homebrew group LAST — hidden entirely when no brew casks.
   if (showBrew) {
     parts.push(`<div class="upd-head upd-head-brew">${icon('box', 14)}${escapeHtml(t('updHomebrew'))} · ${casks.length}</div>`);
-    parts.push(casks.map(row).join(''));
+    parts.push(casks.map(a => row(a, false)).join(''));
   }
 
   body.innerHTML = parts.join('');
@@ -3958,17 +3988,16 @@ function resetUpdBtn(btn) {
    #permModal promise flow, temporarily swapping its title/button copy. */
 async function confirmUncertainCask(name, reason, onProceed, message, okLabel) {
   const title = $('permTitle'), ok = $('permOk');
-  const savedTitle = title.innerHTML, savedOk = ok.innerHTML;
   title.innerHTML = icon('alert', 16) + escapeHtml(t('updConfirmTitle'));
   ok.classList.remove('btn-danger'); ok.classList.add('btn-primary');
   ok.innerHTML = icon('download', 14) + escapeHtml(okLabel || t('updConfirmProceed'));
   const proceed = await confirmPermanent(
     `<b>${escapeHtml(name)}</b><br>${escapeHtml(message || t('updConfirmUncertain'))} <span style="color:var(--text-3)">${escapeHtml(reason || '')}</span>`);
-  // Restore the swapped title/button only when this is still the last confirm —
-  // a newer confirmPermanent pending (double-open) owns the chrome now, and a
-  // close (Cancel/X/Escape/backdrop) must always undo the swap.
+  // Restore the default Bin-empty chrome from static defaults when no newer
+  // confirmPermanent is pending — avoids restoring a corrupted copy after double-open.
   if (!permResolve) {
-    title.innerHTML = savedTitle; ok.innerHTML = savedOk;
+    title.innerHTML = icon('alert', 16) + 'Empty the Bin?';
+    ok.innerHTML = icon('trash', 14) + 'Empty permanently';
     ok.classList.remove('btn-primary'); ok.classList.add('btn-danger');
   }
   if (proceed) onProceed();
@@ -4112,7 +4141,7 @@ function confirmPermanent(text) {
   return new Promise(res => { permResolve = res; });
 }
 function resolvePerm(v) { if (permResolve) { const r = permResolve; permResolve = null; r(v); } }
-$('permOk').addEventListener('click', () => { closeModal('permModal'); resolvePerm(true); });
+$('permOk').addEventListener('click', () => { resolvePerm(true); closeModal('permModal'); });
 // Any dismissal (Cancel, X, or backdrop) resolves the promise as "cancelled".
 $('permModal').addEventListener('click', (e) => {
   if (e.target.id === 'permModal' || e.target.closest('[data-close="permModal"]')) resolvePerm(false);
@@ -4166,16 +4195,23 @@ function fcSelectedTotal() {
 }
 /**
  * The Smart Scan button walks a phase machine:
- *   scan   — disabled spinner while scans run
- *   review — list visible; "Remove <size>" over the ticked items
- *   done   — "Scan again", restarts the flow
- *   error  — "Try again", restarts the flow after a failed scan
+ *   scan        — disabled spinner while scans run
+ *   review      — list visible; "Remove <size>" over the ticked items
+ *   done        — "Scan again", restarts the flow
+ *   error       — "Try again", restarts the flow after a failed scan
+ *   unsupported — disabled "macOS only" on non-macOS hosts
  * (cleaning is a transient state guarded by fc.cleaning)
  */
 function refreshFcButton() {
   const fc = state.fastclean;
   if (fc.cleaning) return; // don't clobber the cleaning ring
   const btn = $('fcCleanBtn');
+  if (fc.phase === 'unsupported') {
+    btn.disabled = true;
+    btn.querySelector('.fc-cta-main').textContent = 'macOS only';
+    $('fcCtaSize').textContent = '';
+    return;
+  }
   if (fc.phase === 'scan') {
     btn.disabled = true;
     btn.querySelector('.fc-cta-main').textContent = t('scanning');
@@ -4271,12 +4307,13 @@ function renderFcList() {
 function resumeFcSizePolls() {
   const fc = state.fastclean;
   const missing = fc.planEntries.filter(e => fc.entrySizes[e.name] == null);
-  if (!missing.length) return;
+  const needBin = fc.trashAccessible && !!fc.trashScanId && !fc.binLoaded;
+  if (!missing.length && !needBin) return;
   const myLoad = fc.loadId;
   const alive = () => fc.loadId === myLoad && state.view === 'fastclean';
   // Sizes live in whichever scan actually walked the entry's directory; poll
   // both sources (cache + trash). An entry resolved by either scan is filled.
-  const scans = [fc.cacheScanId, fc.trashScanId].filter(Boolean);
+  const scans = [missing.length ? fc.cacheScanId : null, (missing.length || needBin) ? fc.trashScanId : null].filter(Boolean);
   if (!scans.length) return;
   let pending = scans.length;
   const repaint = () => { if (!alive()) return; renderFcList(); refreshFcButton(); };
@@ -4290,7 +4327,10 @@ function resumeFcSizePolls() {
         const hit = byName[e.name.toLowerCase()];
         if (hit != null) fc.entrySizes[e.name] = hit;
       }
-      if (scanId === fc.trashScanId && d && d.root) fc.binSize = d.root.size;
+      if (scanId === fc.trashScanId) {
+        if (d && d.root) fc.binSize = d.root.size;
+        fc.binLoaded = true;
+      }
       if (--pending === 0) repaint();
     }, 0, alive);
   }
@@ -4303,6 +4343,7 @@ function resetFc() {
   fc.confirming = false;
   fc.phase = 'scan';
   fc.hasPlan = false;
+  fc.binLoaded = false;
   fc.planEntries = [];
   fc.entrySizes = {};
   fc.selected = new Set();
@@ -4336,7 +4377,9 @@ async function loadFastClean() {
   resetFc();
   fc.binSize = 0; fc.cacheSize = 0; fc.cachePaths = [];
   if (state.system && state.system.platform !== 'darwin') {
+    fc.phase = 'unsupported';
     $('fcSub').textContent = 'Smart Scan is available on macOS only.';
+    refreshFcButton();
     return;
   }
   try {
@@ -4350,13 +4393,16 @@ async function loadFastClean() {
 
     if (!fc.trashAccessible) {
       // ~/.Trash is TCC-protected and we lack Full Disk Access.
+      fc.binLoaded = true;
       $('fcSub').innerHTML = 'Clears application caches. <a href="#" id="fcGrant">Grant Full Disk Access</a> to also empty the Bin.';
       $('fcGrant').addEventListener('click', (e) => {
         e.preventDefault(); openFdaSettings();
         toast('Add MacCleaner (or your terminal) under Full Disk Access, then reopen Smart Scan.');
       });
+    } else if (fc.trashScanId) {
+      pollScanSize(fc.trashScanId, (d) => { fc.binSize = d && d.root ? d.root.size : 0; fc.binLoaded = true; renderFcList(); refreshFcButton(); }, 0, alive);
     } else {
-      pollScanSize(fc.trashScanId, (d) => { fc.binSize = d && d.root ? d.root.size : 0; renderFcList(); refreshFcButton(); }, 0, alive);
+      fc.binLoaded = true;
     }
     // Authoritative deletion set: the server-built cache plan (already scan-authorized).
     // Also surfaces protected/in-use counts so we can be honest about what we skip.
@@ -4374,6 +4420,7 @@ async function loadFastClean() {
         plan = await api('/api/cleaner/cache-plan');
       }
       if (!alive()) return;
+      if (!plan || !Array.isArray(plan.entries)) throw new Error('Cache scan timed out — try again.');
       fc.cacheFlatPaths = plan.flatPaths || [];
       fc.cacheExcluded = (plan.excluded || []).length;
       fc.cacheSkippedRunning = (plan.skippedRunning || []).length;
@@ -4456,6 +4503,7 @@ async function fastCleanRun() {
   const done = [];
   let recovered = 0;       // credit ONLY server-confirmed bytes
   let cleanedItems = 0;
+  let hadError = false;
 
   // Empty Bin FIRST, then trash caches — so freshly-trashed caches aren't purged.
   if (doBin) {
@@ -4472,6 +4520,7 @@ async function fastCleanRun() {
       const freed = typeof r.freedBytes === 'number' ? r.freedBytes : 0;
       recovered += freed; done.push('Bin emptied');
     } catch (e) {
+      hadError = true;
       if (e.code === 'FULL_DISK_ACCESS_REQUIRED') { toast(e.message, 'error'); openFdaSettings(); }
       else toast('Empty Bin failed: ' + e.message, 'error');
     }
@@ -4492,20 +4541,29 @@ async function fastCleanRun() {
       } catch (e) { failed += chunk.length; }
       setFcStatus(t('fcClearing'), (Math.min(i + 400, cachePaths.length) / cachePaths.length) * 100);
     }
+    if (failed) hadError = true;
     cleanedItems += deleted;
-    done.push(`${deleted} cache item${deleted === 1 ? '' : 's'} cleared`);
+    if (deleted > 0) done.push(`${deleted} cache item${deleted === 1 ? '' : 's'} cleared`);
     if (failed) toast(`${failed} cache item${failed === 1 ? '' : 's'} couldn't be cleared — grant Full Disk Access to clear more.`, 'error');
   }
 
   // Finished — in place: checkmark on the mark, updated copy, list hidden,
-  // button becomes "Scan again".
+  // button becomes "Scan again" (or "Try again" if everything failed).
   fc.cleaning = false;
-  fc.phase = 'done';
   btn.classList.remove('cleaning');
   setFcStatus('');
+  if (hadError && !recovered && !cleanedItems && !done.length) {
+    fc.phase = 'error';
+    setFcMark('sparkles', false);
+    $('fcList').hidden = true; $('fcList').innerHTML = '';
+    $('fcSub').textContent = 'Could not clear the selected items — check permissions and try again.';
+    refreshFcButton();
+    return;
+  }
+  fc.phase = 'done';
   setFcMark('checkCircle', true);
   renderFcList(); // hides the list in done phase
-  $('fcSub').textContent = recovered ? `${formatBytes(recovered)} freed — ${done.join(' · ')}.` : 'Nothing needed cleaning.';
+  $('fcSub').textContent = recovered ? `${formatBytes(recovered)} freed — ${done.join(' · ')}.` : (done.length ? `${done.join(' · ')}.` : 'Nothing needed cleaning.');
   refreshFcButton();
   if (recovered) toast(`Smart Scan — ${formatBytes(recovered)} freed`);
   if (recovered || cleanedItems) {
@@ -4593,13 +4651,15 @@ async function loadHealth() {
 
 async function loadMaintenance() {
   document.querySelectorAll('.mnt-status').forEach(s => { s.textContent = ''; });
-  if (!state.system || state.system.platform === 'darwin') loadHealth();
   const box = $('mntLoginItems');
-  if (!box) return;
   if (state.system && state.system.platform !== 'darwin') {
-    box.innerHTML = `<div class="muted">${escapeHtml(t('liMacOnly'))}</div>`;
+    if (box) box.innerHTML = `<div class="muted">${escapeHtml(t('liMacOnly'))}</div>`;
+    if ($('tuneHealth')) $('tuneHealth').innerHTML = '<div class="muted">Available on macOS only.</div>';
+    if ($('mntLaunchAgents')) $('mntLaunchAgents').innerHTML = '<div class="muted">Available on macOS only.</div>';
     return;
   }
+  loadHealth();
+  if (!box) return;
   // Both login-item sources prompt on current macOS (System Events →
   // Automation; background items → administrator approval), so nothing is
   // read until the user asks: render the opt-in button straight away.
@@ -5004,8 +5064,9 @@ function updateDupToolbar() {
   const sizes = dupSizeMap();
   let total = 0;
   for (const p of state.dup.selection) total += sizes.get(p) ?? 0;
+  $('dupAutoBtn').disabled = state.dup.status !== 'complete' || !state.dup.groups.length;
   $('dupTrashBtn').disabled = !n;
-  $('dupTrashBtn').innerHTML = icon('trash', 14) + (n ? `Move ${n} to Trash (${formatBytes(total)})` : 'Move to Trash');
+  $('dupTrashBtn').innerHTML = icon('trash', 14) + (n ? `Move ${n} to Trash (${formatBytes(total)})` : escapeHtml(t('moveToTrash')));
 }
 
 $('dupAutoBtn').addEventListener('click', () => {
@@ -5454,11 +5515,14 @@ setInterval(async () => {
 }, 60_000);
 
 /* ───────────────────────────── Modal plumbing ───────────────────────────── */
-function closeModal(id) { $(id).classList.remove('open'); }
+function closeModal(id) {
+  $(id).classList.remove('open');
+  if (id === 'permModal') resolvePerm(false);
+}
 document.querySelectorAll('[data-close]').forEach(b =>
   b.addEventListener('click', () => closeModal(b.dataset.close)));
 document.querySelectorAll('.modal-backdrop').forEach(bd =>
-  bd.addEventListener('mousedown', (e) => { if (e.target === bd) bd.classList.remove('open'); }));
+  bd.addEventListener('mousedown', (e) => { if (e.target === bd) closeModal(bd.id); }));
 
 /* ═══════════════════════════════════════════════════════════════════════
    Fan control + live sensors. The shared poller runs only while the Fans view
@@ -5878,8 +5942,8 @@ function renderCtrlPane(s, mode) {
       const rpm = f.minRpm + Math.round((f.maxRpm - f.minRpm) * p / 100);
       const wrap = sl.closest('.custom-fan');
       wrap.querySelector('.cf-rpm').innerHTML = `${p}% · <span class="cf-rpmv">${formatCount(rpm)}</span> RPM`;
-      clearTimeout(state.fans.customTimer);
-      state.fans.customTimer = setTimeout(() => commitBoost(id, p), 400);
+      clearTimeout(state.fans.customTimers[id]);
+      state.fans.customTimers[id] = setTimeout(() => commitBoost(id, p), 400);
     });
   });
 }
@@ -5901,7 +5965,7 @@ async function commitBoost(fan, percent) {
     // Reflect mapped RPM from the response where available.
     if (res.applied && $('boostMapped') && fan === 'all') {
       $('boostMapped').innerHTML = res.applied.map(a => {
-        const f = (state.fans.status.fans || []).find(x => x.id === a.fan);
+        const f = ((state.fans.status && state.fans.status.fans) || []).find(x => x.id === a.fan);
         return `<div class="mapped-row"><span class="mr-name">${escapeHtml(f ? f.label : 'Fan ' + a.fan)}</span><span class="mr-rpm num">${formatCount(a.rpm)} RPM</span></div>`;
       }).join('');
     }
@@ -5910,7 +5974,10 @@ async function commitBoost(fan, percent) {
     if (e.code === 'HELPER_NOT_INSTALLED') {
       // Helper vanished — fall back to onboarding.
       state.fans.helperState = 'not-installed';
-      renderControl(state.fans.status);
+      if (state.fans.status) {
+        state.fans.status.helperState = 'not-installed';
+        renderControl(state.fans.status);
+      }
       toast(t('onboardTitle'), 'error');
     } else {
       toast(e.message, 'error');
@@ -5919,22 +5986,34 @@ async function commitBoost(fan, percent) {
 }
 
 async function setFansAuto() {
+  clearTimeout(state.fans.boostTimer);
+  state.fans.boostTimer = 0;
+  for (const id of Object.keys(state.fans.customTimers)) {
+    clearTimeout(state.fans.customTimers[id]);
+    delete state.fans.customTimers[id];
+  }
   try {
     const res = await api('/api/fans/auto', { method: 'POST' });
-    state.fans.helperState = res.helperState || 'installed';
+    const nextState = res.helperState || 'installed';
+    state.fans.helperState = nextState;
+    state.fans.boostSource = null;
     state.fans.viewMode = 'auto';
     state.fans.boostPct = 0;
     state.fans.customPct = {};
     toast(t('autoRestored'));
     fetchFanStatus();
-    renderControl(state.fans.status);
+    if (state.fans.status) {
+      state.fans.status.helperState = nextState;
+      state.fans.status.boostSource = null;
+      renderControl(state.fans.status);
+    }
   } catch (e) { toast(e.message, 'error'); }
 }
 
 /* ── Onboarding: install / uninstall helper ── */
 async function installHelper() {
   const btn = $('installHelperBtn');
-  if (btn) { btn.disabled = true; btn.innerHTML = icon('loader', 15, 'spin') + t('installHelper'); }
+  if (btn) { btn.disabled = true; btn.innerHTML = icon('loader', 15, REDUCED ? '' : 'spin') + t('installHelper'); }
   try {
     const res = await api('/api/fans/install-helper', { method: 'POST' });
     if (res.status === 'installed') {
@@ -6145,7 +6224,9 @@ dashPollAdjust(); // start the live CPU/RAM/battery poller (Dashboard + Performa
 
 /* Software-updates toggle (Electron only — the browser build has no updater). */
 if (window.treemapDesktop?.getAutoUpdates) {
+  const sec = $('swUpdatesSection');
   const row = $('swUpdatesRow');
+  if (sec) sec.hidden = false;
   if (row) {
     row.hidden = false;
     window.treemapDesktop.getAutoUpdates().then((on) => {

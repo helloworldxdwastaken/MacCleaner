@@ -1,7 +1,10 @@
 import { execFile } from 'child_process';
+import { promises as dns } from 'dns';
 import { promises as fsp, constants as fsConstants } from 'fs';
+import net from 'net';
 import path from 'path';
 import { appRoots, appIconDataUri, listInstalledApps, isAppRunning } from './apps';
+import { readPlistObject } from '../utils/plist';
 import { BrewUpgradeResult, MasUpdate, AppUpdate, AppUpdateInfo, AppSummary } from '../models/types';
 import { AppError } from '../middleware/errorHandler';
 
@@ -215,7 +218,7 @@ export async function outdatedMasApps(): Promise<MasOutdatedResult> {
   let unparsed = 0;
   for (const line of stdout.split('\n')) {
     if (!line.trim()) continue;
-    const m = line.match(/^\s*(\d+)\s+(.+?)\s+\((.+?)\s*->\s*(.+?)\)\s*$/);
+    const m = line.match(/^\s*(\d+)\s+(.+?)\s+\(([^()]+?)\s*->\s*([^()]+?)\)\s*$/);
     if (!m) {
       unparsed++; // counted, not dropped — a format change must not read as "no updates"
       continue;
@@ -252,28 +255,25 @@ export async function upgradeMas(id: string, opts: { quitFirst?: boolean } = {})
   if (!/^\d+$/.test(id)) return { ok: false, token: id, message: 'Invalid App Store id' };
   // Same running-app guard as the cask path: `mas upgrade` swaps the .app in
   // place, which breaks (or silently corrupts state of) a running app.
+  // Always fail closed: even if `mas outdated` missed/dropped the id, resolve
+  // the installed bundle and refuse if it cannot be located.
   const hit = (await outdatedMasApps()).updates.find((m) => m.id === id);
-  if (hit) {
-    // Locate the installed app behind the outdated id — by bundle id when mas
-    // exposes one (`mas info`), else by name. If it can't be located at all we
-    // can't run the running-app guard, so fail closed instead of upgrading
-    // blind (an unidentified target may be mid-run).
-    const apps = await listInstalledApps();
-    const bundleId = await masBundleId(mas, id);
-    const app =
-      (bundleId && apps.find((a) => (a.bundleId ?? '').toLowerCase() === bundleId)) ||
-      apps.find((a) => normalizeToken(a.name) === normalizeToken(hit.name));
-    if (!app) {
-      throw new AppError(
-        409,
-        'UNKNOWN_TARGET',
-        `Installed app for App Store id ${id} could not be located — update it from the App Store app instead.`
-      );
-    }
-    if (opts.quitFirst && (await isAppRunning(app.executable, app.path))) await quitAppGracefully(app);
-    if (await isAppRunning(app.executable, app.path)) {
-      throw new AppError(409, 'APP_RUNNING', `${app.name} is still open — close it, then run the update again.`);
-    }
+  const apps = await listInstalledApps();
+  const bundleId = await masBundleId(mas, id);
+  const app =
+    (bundleId && apps.find((a) => (a.bundleId ?? '').toLowerCase() === bundleId)) ||
+    (hit && apps.find((a) => normalizeToken(a.name) === normalizeToken(hit.name))) ||
+    null;
+  if (!app) {
+    throw new AppError(
+      409,
+      'UNKNOWN_TARGET',
+      `Installed app for App Store id ${id} could not be located — update it from the App Store app instead.`
+    );
+  }
+  if (opts.quitFirst && (await isAppRunning(app.executable, app.path))) await quitAppGracefully(app);
+  if (await isAppRunning(app.executable, app.path)) {
+    throw new AppError(409, 'APP_RUNNING', `${app.name} is still open — close it, then run the update again.`);
   }
   try {
     const { stdout } = await execFileP(mas, ['upgrade', id], 10 * 60 * 1000);
@@ -286,7 +286,7 @@ export async function upgradeMas(id: string, opts: { quitFirst?: boolean } = {})
 
 /** Launch a .app so it runs its own updater (Sparkle/built-in). Caller validates the path. */
 export async function openApp(appPath: string): Promise<void> {
-  await execFileP('/usr/bin/open', [appPath], 10000);
+  await execFileP('/usr/bin/open', ['--', appPath], 10000);
 }
 
 /* ---------- Sparkle update detection (read each app's appcast feed) ----------
@@ -299,17 +299,62 @@ export async function openApp(appPath: string): Promise<void> {
 
 interface PlistInfo { feedURL: string | null; build: string | null; shortVersion: string | null; }
 
+/** Reject private, loopback, link-local, and reserved IPs for outbound Sparkle feeds. */
+function isPrivateOrLoopbackIp(ip: string): boolean {
+  const lower = ip.toLowerCase();
+  if (lower.startsWith('::ffff:')) return isPrivateOrLoopbackIp(lower.slice(7));
+  if (net.isIPv4(lower)) {
+    const [a, b] = lower.split('.').map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (net.isIPv6(lower)) {
+    return (
+      lower === '::1' ||
+      lower === '::' ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.startsWith('fe8') ||
+      lower.startsWith('fe9') ||
+      lower.startsWith('fea') ||
+      lower.startsWith('feb')
+    );
+  }
+  return true;
+}
+
+async function isSafePublicHttpsUrl(raw: string): Promise<boolean> {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'https:') return false;
+  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    return false;
+  }
+  if (net.isIP(host)) return !isPrivateOrLoopbackIp(host);
+  try {
+    const addrs = await dns.lookup(host, { all: true });
+    if (addrs.length === 0) return false;
+    return addrs.every((a) => !isPrivateOrLoopbackIp(a.address));
+  } catch {
+    return false;
+  }
+}
+
 async function readPlistInfo(appPath: string): Promise<PlistInfo> {
   try {
-    const { stdout } = await execFileP(
-      '/usr/bin/plutil',
-      ['-convert', 'json', '-o', '-', path.join(appPath, 'Contents', 'Info.plist')],
-      5000
-    );
-    const j = JSON.parse(stdout) as Record<string, unknown>;
-    const feed = typeof j.SUFeedURL === 'string' ? j.SUFeedURL : null;
+    const j = await readPlistObject(path.join(appPath, 'Contents', 'Info.plist'), 5000);
+    const feed = typeof j.SUFeedURL === 'string' ? j.SUFeedURL.trim() : null;
     return {
-      feedURL: feed && /^https?:\/\//i.test(feed) ? feed : null,
+      feedURL: feed && /^https:\/\//i.test(feed) ? feed : null,
       build: j.CFBundleVersion != null ? String(j.CFBundleVersion) : null,
       shortVersion: j.CFBundleShortVersionString != null ? String(j.CFBundleShortVersionString) : null,
     };
@@ -326,17 +371,21 @@ async function readPlistInfo(appPath: string): Promise<PlistInfo> {
  * is "2.0.0-beta" from being advertised as an update over an installed "2.0.0",
  * and prevents same-version items from ever counting as an update.
  */
-function cmpVersion(a: string, b: string): number {
-  const PRERELEASE = /(alpha|beta|rc|dev|pre|nightly|canary|eap|snapshot|preview)/i;
+export function cmpVersion(a: string, b: string): number {
+  const PRERELEASE = /(?:^|[^a-z])(alpha|beta|rc|dev|pre|nightly|canary|eap|snapshot|preview)(?:[^a-z]|$)/i;
+  // Strip semver "+build" metadata before evaluating pre-release tags or cores.
+  const withoutBuild = (s: string): string => String(s).split('+')[0];
   // Detect a pre-release BEFORE stripping numbers — matches "-beta", "beta1",
   // "rc2", " (beta)", etc. A bare "b<n>"/"a<n>" only counts as pre-release when
-  // it directly abuts the version core (e.g. "2.0.0b1"), never a standalone word.
-  const hasPrerelease = (s: string): boolean =>
-    PRERELEASE.test(s) || /\d[ab]\d/i.test(s);
+  // it directly abuts the version core (e.g. "2.0.0b1"), never inside a word.
+  const hasPrerelease = (s: string): boolean => {
+    const clean = withoutBuild(s);
+    return PRERELEASE.test(clean) || /\d[ab]\d/i.test(clean);
+  };
   // Take only the numeric CORE — everything up to the first pre-release marker —
   // so "2.0.0-beta1" and "2.0.0b1" both reduce to [2,0,0], not [2,0,0,1].
   const core = (s: string): string => {
-    const str = String(s);
+    const str = withoutBuild(s);
     const m = str.match(PRERELEASE);
     let cut = m && m.index !== undefined ? m.index : str.length;
     const ab = str.match(/\d([ab])\d/i);
@@ -378,32 +427,47 @@ async function currentOsVersion(): Promise<string | null> {
 }
 
 /**
- * Newest RUNNABLE item in a Sparkle appcast (by sparkle:version). Items whose
- * `sparkle:minimumSystemVersion` exceeds the current macOS are skipped, so we
- * never advertise an update the OS can't install. When `osVersion` is null
- * (couldn't determine) the filter is a no-op — we don't hide real updates on a
- * best-effort miss.
+ * Newest RUNNABLE stable item in a Sparkle appcast (by sparkle:version).
+ * Strips XML comments, skips Sparkle 2 non-default `<sparkle:channel>` items
+ * (beta/nightly), skips non-macOS `sparkle:os` items, and enforces both
+ * `sparkle:minimumSystemVersion` and `sparkle:maximumSystemVersion`.
  */
-function parseAppcastLatest(xml: string, osVersion: string | null): { build: string; short: string | null } | null {
+export function parseAppcastLatest(xml: string, osVersion: string | null): { build: string; short: string | null } | null {
   const grab = (s: string, attr: RegExp, el: RegExp): string | null => {
     const m = s.match(attr) || s.match(el);
     return m ? m[1].trim() : null;
   };
-  const items = xml.split(/<item[\s>]/i).slice(1);
+  const stripped = xml.replace(/<!--[\s\S]*?-->/g, '');
+  const rawItems = stripped.split(/<item[\s>]/i).slice(1);
   let best: { build: string; short: string | null } | null = null;
-  for (const it of items) {
-    const build = grab(it, /sparkle:version="([^"]+)"/i, /<sparkle:version>([^<]+)<\/sparkle:version>/i);
+  for (const raw of rawItems) {
+    const endIdx = raw.search(/<\/item>/i);
+    const it = endIdx >= 0 ? raw.slice(0, endIdx) : raw;
+    // Skip Sparkle 2 non-default release channels (e.g. beta, nightly).
+    const channel = grab(it, /sparkle:channel=["']([^"']+)["']/i, /<sparkle:channel>([^<]+)<\/sparkle:channel>/i);
+    if (channel && channel.toLowerCase() !== 'release') continue;
+    // Skip items explicitly marked for another OS (e.g. "windows").
+    const osTag = grab(it, /sparkle:os=["']([^"']+)["']/i, /<sparkle:os>([^<]+)<\/sparkle:os>/i);
+    if (osTag && !/^(macos|osx|darwin)$/i.test(osTag)) continue;
+
+    const build = grab(it, /sparkle:version=["']([^"']+)["']/i, /<sparkle:version>([^<]+)<\/sparkle:version>/i);
     if (!build) continue;
-    // Respect minimumSystemVersion — skip items this Mac's OS is too old to run.
+    // Respect minimumSystemVersion & maximumSystemVersion.
     const minOs = grab(
       it,
-      /sparkle:minimumSystemVersion="([^"]+)"/i,
+      /sparkle:minimumSystemVersion=["']([^"']+)["']/i,
       /<sparkle:minimumSystemVersion>([^<]+)<\/sparkle:minimumSystemVersion>/i
     );
     if (osVersion && minOs && cmpVersion(minOs, osVersion) > 0) continue; // OS too old
+    const maxOs = grab(
+      it,
+      /sparkle:maximumSystemVersion=["']([^"']+)["']/i,
+      /<sparkle:maximumSystemVersion>([^<]+)<\/sparkle:maximumSystemVersion>/i
+    );
+    if (osVersion && maxOs && cmpVersion(osVersion, maxOs) > 0) continue; // OS too new
     const short = grab(
       it,
-      /sparkle:shortVersionString="([^"]+)"/i,
+      /sparkle:shortVersionString=["']([^"']+)["']/i,
       /<sparkle:shortVersionString>([^<]+)<\/sparkle:shortVersionString>/i
     );
     if (!best || cmpVersion(build, best.build) > 0) best = { build, short };
@@ -417,18 +481,60 @@ function parseAppcastLatest(xml: string, osVersion: string | null): { build: str
 // app's vendor server; vendor feeds are third-party, keep the traffic rare.
 const APPCAST_TTL = 5 * 60 * 1000;
 const APPCAST_CACHE_MAX = 512;
+const APPCAST_MAX_BYTES = 2 * 1024 * 1024;
 const appcastCache = new Map<string, { at: number; xml: string | null }>();
+
+async function readTextCapped(res: Response, maxBytes: number): Promise<string | null> {
+  const cl = Number(res.headers.get('content-length') || 0);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    res.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (!res.body) return null;
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
+}
 
 async function fetchAppcast(url: string): Promise<string | null> {
   const hit = appcastCache.get(url);
   if (hit && Date.now() - hit.at < APPCAST_TTL) return hit.xml;
   let xml: string | null = null;
   try {
-    const res = await fetch(url, {
-      signal: AbortSignal.timeout(8000),
-      headers: { 'User-Agent': 'MacCleaner-Updater', Accept: 'application/rss+xml, application/xml, text/xml' },
-    });
-    if (res.ok) xml = await res.text();
+    // Follow up to 3 redirects manually so every hop is re-validated against
+    // the public-HTTPS SSRF guard (prevents redirect-to-localhost).
+    let current = url;
+    for (let hop = 0; hop < 4; hop++) {
+      if (!(await isSafePublicHttpsUrl(current))) break;
+      const res = await fetch(current, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(8000),
+        headers: { 'User-Agent': 'MacCleaner-Updater', Accept: 'application/rss+xml, application/xml, text/xml' },
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        res.body?.cancel().catch(() => {});
+        if (!loc) break;
+        current = new URL(loc, current).toString();
+        continue;
+      }
+      if (res.ok) xml = await readTextCapped(res, APPCAST_MAX_BYTES);
+      else res.body?.cancel().catch(() => {});
+      break;
+    }
   } catch {
     /* network hiccup — cached as null so a dead feed isn't re-polled either */
   }
@@ -692,9 +798,32 @@ async function resolveCaskApp(token: string): Promise<AppSummary> {
   return app;
 }
 
+const CASK_TOKEN_RE = /^[a-z0-9][a-z0-9@+._-]*$/i;
+
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
 /** The guards that make a cask force-install safe. Re-run immediately before
  *  exec (inside the brew lock) so they hold at exec time, not just request time. */
-async function guardCaskTarget(app: AppSummary): Promise<void> {
+async function guardCaskTarget(app: AppSummary, token: string): Promise<void> {
+  if (app.updateSource === 'mas') {
+    throw new AppError(
+      409,
+      'MAS_APP',
+      `${app.name} was installed from the Mac App Store — refusing to overwrite it with a Homebrew cask.`
+    );
+  }
+  const catalog = await caskCatalog();
+  const candidates = catalog.map.get(normalizeToken(app.name)) ?? [];
+  const matchedCask = candidates.find((c) => c.token === token);
+  if (!matchedCask || gateCaskMatch(matchedCask, app.bundleId, app.version || '0') === null) {
+    throw new AppError(
+      409,
+      'VENDOR_MISMATCH',
+      `The Homebrew cask "${token}" has a different bundle id than ${app.name} — refusing to overwrite it.`
+    );
+  }
   if (!app.path.startsWith('/Applications/')) {
     throw new AppError(
       409,
@@ -760,13 +889,9 @@ async function verifyCaskInstall(
     }
     if (expected && !brewConfirmed) {
       // The bundle only exposes the marketing version, so strip a trailing
-      // numeric build suffix from the cask's version before the "older than
-      // expected" comparison — otherwise an installed "19.0.0" reads as older
-      // than cask "19.0.0-54779" and a successful install is misreported as
-      // incomplete. Word suffixes (beta/rc/…) are NOT stripped: cmpVersion
-      // already ranks those below the plain release, which is the right
-      // direction for "is the installed build behind?".
-      const expectedCore = expected.replace(/-v?\d+$/, '');
+      // numeric build suffix (-54779 or +456) from the cask's version before
+      // comparing. Word suffixes (beta/rc/…) are NOT stripped.
+      const expectedCore = expected.replace(/[+-](?:v|build\.?)?\d+$/i, '');
       if (cmpVersion(installed, expectedCore) < 0) {
         return `Update incomplete: ${app.name} is version ${installed}, expected ${expected}. Try updating again, or finish in Terminal.`;
       }
@@ -841,6 +966,7 @@ async function quitAppGracefully(app: AppSummary): Promise<void> {
 }
 
 export async function upgradeCaskAdopt(token: string, opts: { quitFirst?: boolean } = {}): Promise<BrewUpgradeResult> {
+  if (!CASK_TOKEN_RE.test(token)) throw new AppError(400, 'INVALID_TOKEN', 'Invalid Homebrew cask token');
   const brew = await brewPath();
   if (!brew) return { ok: false, token, message: 'Homebrew is not installed' };
 
@@ -849,18 +975,20 @@ export async function upgradeCaskAdopt(token: string, opts: { quitFirst?: boolea
   const app = await resolveCaskApp(token);
   // The user said "quit it for me" — do that, then let the guard re-check.
   if (opts.quitFirst && (await isAppRunning(app.executable, app.path))) await quitAppGracefully(app);
-  await guardCaskTarget(app);
+  await guardCaskTarget(app, token);
 
   try {
     let fresh: AppSummary = app;
     let buildBefore: string | null = null;
     const { stdout } = await withBrewLock(async () => {
       // ...then re-resolve + re-guard INSIDE the lock, immediately before
-      // exec: another request can quit/move/uninstall the app while we waited
-      // on the brew chain, and the guards must hold at exec time, not just
-      // request time.
+      // exec: another request can quit/reopen/move/uninstall the app while we
+      // waited on the brew chain, and the guards must hold at exec time.
       fresh = await resolveCaskApp(token);
-      await guardCaskTarget(fresh);
+      if (opts.quitFirst && (await isAppRunning(fresh.executable, fresh.path))) {
+        await quitAppGracefully(fresh);
+      }
+      await guardCaskTarget(fresh, token);
       buildBefore = (await readPlistInfo(fresh.path)).build;
       // 45 min: a kill mid-install (multi-GB download on a slow link) leaves a
       // half-replaced app — the old 10 min cap caused exactly that.
@@ -919,8 +1047,12 @@ export function brewErrorLine(output: string): string {
 }
 
 /** Open Terminal and run the cask update there, so the user can enter their
- *  admin password interactively. Token is validated by the caller. */
+ *  admin password interactively. Enforces the same target + running-app guards
+ *  as upgradeCaskAdopt so Terminal cannot bypass safety checks. */
 export async function upgradeCaskInTerminal(token: string): Promise<void> {
+  if (!CASK_TOKEN_RE.test(token)) {
+    throw new AppError(400, 'INVALID_TOKEN', 'Invalid Homebrew cask token');
+  }
   // The Terminal session runs brew OUTSIDE this process, where our write queue
   // has no reach — so refuse to open it while any brew write is running or
   // queued (two concurrent writers race brew's global lock and corrupt the
@@ -935,15 +1067,27 @@ export async function upgradeCaskInTerminal(token: string): Promise<void> {
     );
   }
   await withBrewLock(async () => {
+    const app = await resolveCaskApp(token);
+    await guardCaskTarget(app, token);
     const brew = (await brewPath()) || 'brew';
-    const cmd = `${brew} ${(await caskUpgradeArgs(token)).join(' ')}`;
+    const args = await caskUpgradeArgs(token);
+    const cmd = [brew, ...args].map(shellQuote).join(' ');
     const esc = cmd.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    await execFileP('/usr/bin/osascript', [
-      '-e', 'tell application "Terminal"',
-      '-e', 'activate',
-      '-e', `do script "${esc}"`,
-      '-e', 'end tell',
-    ], 10000);
+    try {
+      // 60s: first run shows macOS Automation consent prompt for Terminal.
+      await execFileP('/usr/bin/osascript', [
+        '-e', 'tell application "Terminal"',
+        '-e', 'activate',
+        '-e', `do script "${esc}"`,
+        '-e', 'end tell',
+      ], 60000);
+    } catch {
+      throw new AppError(
+        409,
+        'TERMINAL_UNAVAILABLE',
+        `Could not open Terminal (allow MacCleaner to control Terminal in System Settings → Privacy & Security → Automation), or run this yourself: ${cmd}`
+      );
+    }
   });
 }
 

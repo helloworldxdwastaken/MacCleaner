@@ -1,7 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { promises as fsp } from 'fs';
 import path from 'path';
-import { sanitizePath, isInside } from '../utils/pathSanitizer';
+import { sanitizePath, isInside, isBlockedOrAncestor } from '../utils/pathSanitizer';
 import { allScans } from '../services/diskScanner';
 import { AppError } from './errorHandler';
 
@@ -68,14 +68,31 @@ export function insideAnyScanRoot(p: string): boolean {
 
 /** Reject body paths that fall outside every completed scan root. */
 export async function requireInsideScanRoot(req: Request, _res: Response, next: NextFunction): Promise<void> {
-  const body = req.body as { path?: string; paths?: string[] };
+  const body = (req.body ?? {}) as { path?: unknown; paths?: unknown };
+  if (body.paths !== undefined && !Array.isArray(body.paths)) {
+    next(new AppError(400, 'PATHS_INVALID', '"paths" must be an array of strings'));
+    return;
+  }
+  if (body.path !== undefined && typeof body.path !== 'string') {
+    next(new AppError(400, 'PATH_INVALID', '"path" must be a string'));
+    return;
+  }
+  const bodyPaths = (body.paths ?? []) as unknown[];
+  if (bodyPaths.some((item) => typeof item !== 'string')) {
+    next(new AppError(400, 'PATHS_INVALID', 'Every entry in "paths" must be a string'));
+    return;
+  }
   // Check BOTH fields: a request carrying `path` plus an empty `paths` must
   // not skip validation of `path`.
-  const candidates = [...(body.paths ?? []), ...(body.path !== undefined ? [body.path] : [])];
+  const candidates = [
+    ...(bodyPaths as string[]),
+    ...(typeof body.path === 'string' ? [body.path] : []),
+  ];
   if (candidates.length === 0) {
     next(new AppError(400, 'PATH_REQUIRED', 'Request body must include "path" or "paths"'));
     return;
   }
+  const isDelete = req.method === 'DELETE';
   for (const p of candidates) {
     // Resolve symlinks in the parent chain: lexical containment alone lets a
     // link planted inside a scanned tree make a path OUTSIDE it look
@@ -87,8 +104,12 @@ export async function requireInsideScanRoot(req: Request, _res: Response, next: 
     } catch {
       // Vanished parent — keep the lexical path; the delete itself reports it.
     }
-    sanitizePath(real); // blocklist applies to the real location too (throws -> errorHandler)
-    if (!insideAnyScanRoot(real)) {
+    const cleanReal = sanitizePath(real); // blocklist applies to the real location too (throws -> errorHandler)
+    if (isDelete && isBlockedOrAncestor(cleanReal)) {
+      next(new AppError(400, 'PATH_BLOCKED', `Deleting "${p}" is not allowed because it contains protected system or credential folders`));
+      return;
+    }
+    if (!insideAnyScanRoot(cleanReal)) {
       next(
         new AppError(
           403,

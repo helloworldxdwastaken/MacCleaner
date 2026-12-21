@@ -124,7 +124,15 @@ async function readJsonStatus<T>(name: string, fallback: T): Promise<{ status: R
     return { status: 'quarantined', value: fallback };
   }
   try {
-    return { status: 'ok', value: JSON.parse(raw) as T };
+    const parsed = JSON.parse(raw) as unknown;
+    const expectObj = fallback !== null && typeof fallback === 'object';
+    if (expectObj) {
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) !== Array.isArray(fallback)) {
+        await quarantineFile(file);
+        return { status: 'quarantined', value: fallback };
+      }
+    }
+    return { status: 'ok', value: parsed as T };
   } catch {
     await quarantineFile(file); // corrupt JSON — preserve the bytes for recovery
     return { status: 'quarantined', value: fallback };

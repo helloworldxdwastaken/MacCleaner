@@ -58,13 +58,31 @@ const WINDOWS_BLOCKLIST = [
   'c:\\system volume information',
 ];
 
-function isBlocked(resolved: string): boolean {
+export function isBlocked(resolved: string): boolean {
   if (process.platform === 'win32') {
     const lower = resolved.toLowerCase();
     return WINDOWS_BLOCKLIST.some((b) => lower === b || lower.startsWith(b + path.sep));
   }
   const lower = resolved.toLowerCase();
   return UNIX_BLOCKLIST.some((b) => lower === b || lower.startsWith(b + '/'));
+}
+
+/**
+ * True when `resolved` is itself blocked OR is an ancestor of a blocklisted
+ * directory (e.g. `~`, `~/Library`, `/private`, `/private/var`, `C:\Windows`).
+ * Enforced on destructive verbs (`DELETE /api/files`) so scanning `~` or
+ * `~/Library` stays allowed while trashing them (and every secret/OS folder
+ * inside them) is always refused.
+ */
+export function isBlockedOrAncestor(resolved: string): boolean {
+  if (isBlocked(resolved)) return true;
+  const lower = resolved.toLowerCase();
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  const homeLower = path.resolve(os.homedir()).toLowerCase();
+  if (lower === homeLower) return true;
+  const list = process.platform === 'win32' ? WINDOWS_BLOCKLIST : UNIX_BLOCKLIST;
+  const prefix = lower.endsWith(sep) ? lower : lower + sep;
+  return list.some((b) => b.startsWith(prefix));
 }
 
 /**
@@ -106,5 +124,5 @@ export function sanitizePath(input: unknown): string {
 export function isInside(parent: string, child: string): boolean {
   const rel = path.relative(parent, child);
   if (rel === '') return true;
-  return !rel.startsWith('..') && !path.isAbsolute(rel);
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
 }

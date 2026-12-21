@@ -325,8 +325,8 @@ final class Daemon {
             // Validation, clamping, SMC writes, and bookkeeping all run on
             // stateQueue — see the "status" case for why.
             let reply: [String: Any] = stateQueue.sync {
-                guard fan < fans.fanCount() else {
-                    return ["ok": false, "error": "invalid fan index"]
+                guard fan >= 0, fan < min(fans.fanCount(), 10), rpm.isFinite else {
+                    return ["ok": false, "error": "invalid fan index or rpm"]
                 }
                 // Mode 3 is the NORMAL system-managed state on Apple Silicon
                 // (fans parked at 0 rpm when idle), not an emergency takeover —

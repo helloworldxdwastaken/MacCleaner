@@ -59,6 +59,11 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
     res.status(400).json({ error: 'Malformed JSON body', code: 'BAD_JSON' });
     return;
   }
+  const httpErr = err as { status?: number; statusCode?: number; type?: string } | null;
+  if (httpErr && (httpErr.status === 413 || httpErr.statusCode === 413 || httpErr.type === 'entity.too.large')) {
+    res.status(413).json({ error: 'Request body too large', code: 'PAYLOAD_TOO_LARGE' });
+    return;
+  }
 
   // Unknown failure: log it, hide internals from the client.
   console.error('[treemap] unhandled error:', err);

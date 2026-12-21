@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import { startScan } from './diskScanner';
 import { getAppIconPng } from './maintenance';
+import { readPlistObject } from '../utils/plist';
 import { AppSummary, AppLeftover, AppLeftoversResult } from '../models/types';
 
 /**
@@ -91,16 +92,25 @@ const appMetaCache = new Map<string, { mtimeMs: number; meta: AppSummary }>();
 
 /** Read an app bundle's Info.plist into an AppSummary (best-effort, with icon). */
 async function readAppMeta(appPath: string): Promise<AppSummary> {
+  // Stat Contents/Info.plist (falling back to the .app dir): in-place updates
+  // rewrite Info.plist without modifying the top-level .app directory's mtime.
   let mtimeMs = -1;
   try {
-    mtimeMs = (await fsp.stat(appPath)).mtimeMs;
+    const plistStat = await fsp.stat(path.join(appPath, 'Contents', 'Info.plist'));
+    mtimeMs = plistStat.mtimeMs;
   } catch {
-    /* vanished since listing — fall through; the uncached read degrades anyway */
+    try {
+      mtimeMs = (await fsp.stat(appPath)).mtimeMs;
+    } catch {
+      /* vanished since listing — do not cache negative reads */
+    }
   }
-  const hit = appMetaCache.get(appPath);
-  if (hit && hit.mtimeMs === mtimeMs) return hit.meta;
+  if (mtimeMs >= 0) {
+    const hit = appMetaCache.get(appPath);
+    if (hit && hit.mtimeMs === mtimeMs) return hit.meta;
+  }
   const meta = await readAppMetaUncached(appPath);
-  appMetaCache.set(appPath, { mtimeMs, meta });
+  if (mtimeMs >= 0) appMetaCache.set(appPath, { mtimeMs, meta });
   return meta;
 }
 
@@ -109,13 +119,7 @@ async function readAppMetaUncached(appPath: string): Promise<AppSummary> {
   const base = path.basename(appPath).replace(/\.app$/i, '');
   let info: Record<string, unknown> = {};
   try {
-    // plutil converts binary or XML plists to JSON we can parse without a dep.
-    const { stdout } = await execFileP(
-      'plutil',
-      ['-convert', 'json', '-o', '-', path.join(appPath, 'Contents', 'Info.plist')],
-      8000
-    );
-    info = JSON.parse(stdout) as Record<string, unknown>;
+    info = await readPlistObject(path.join(appPath, 'Contents', 'Info.plist'), 8000);
   } catch {
     /* missing/unreadable plist — fall back to the filename */
   }
@@ -183,28 +187,36 @@ export async function listInstalledApps(): Promise<AppSummary[]> {
   return apps;
 }
 
-/** True when a process whose name exactly equals `executable` is running. */
+/** True when a process from `appPath` (preferred) or named `executable` is running. */
 export async function isAppRunning(executable: string | null, appPath?: string | null): Promise<boolean> {
-  if (!executable) return false;
-  // With the bundle path we match the process's OWN executable path. A bare
-  // name is not unique: Parsec's binary is "parsecd", and so is an always-on
-  // Apple daemon (CoreParsec) — by name alone Parsec was "running" forever.
+  // With the bundle path we match the process's OWN executable path — even
+  // when Info.plist couldn't be parsed and `executable` is null. A bare name
+  // is not unique: Parsec's binary is "parsecd", and so is CoreParsec.
   if (appPath) {
     try {
       const { stdout } = await execFileP('/bin/ps', ['-axo', 'comm='], 15000);
-      const prefix = appPath.replace(/\/+$/, '') + '/Contents/';
-      return stdout.split('\n').some((line) => line.trim().startsWith(prefix));
+      const prefixes = new Set<string>([appPath.replace(/\/+$/, '').toLowerCase() + '/contents/']);
+      const real = await fsp.realpath(appPath).catch(() => null);
+      if (real) prefixes.add(real.replace(/\/+$/, '').toLowerCase() + '/contents/');
+      return stdout.split('\n').some((line) => {
+        const comm = line.trim().toLowerCase();
+        for (const p of prefixes) if (comm.startsWith(p)) return true;
+        return false;
+      });
     } catch {
       return true; // can't tell → assume running (the safe side for delete/replace)
     }
   }
+  if (!executable) return false;
   try {
     // pgrep -x matches the process name exactly (no false positives from
-    // substrings, unlike `pgrep -f`). Exit 0 = at least one match.
-    await execFileP('pgrep', ['-x', executable], 5000);
+    // substrings, unlike `pgrep -f`). Exit 0 = at least one match; exit 1 = no match.
+    await execFileP('/usr/bin/pgrep', ['-x', '--', executable], 15000);
     return true;
-  } catch {
-    return false; // exit 1 (no match) or pgrep missing
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    if (code === 1) return false; // clean "no matching process"
+    return true; // timeout / unexpected error → fail closed
   }
 }
 
@@ -327,7 +339,9 @@ async function collectLeftovers(
     const l = n.toLowerCase();
     return l.endsWith('.plist') && idBoundaryMatch(l.replace(/\.plist$/, ''));
   });
-  await matchInDir(L('Group Containers'), 'Group Containers', (n) => idBoundaryMatch(n));
+  // Group Containers are frequently shared across a vendor's app suite — flag
+  // them as uncertain so the user explicitly opts in before trashing them.
+  await matchInDir(L('Group Containers'), 'Group Containers', (n) => idBoundaryMatch(n), { nameOnly: true });
 
   // Name-matched folders (some apps name support dirs by their human name).
   // Name-only matching can't tell two vendors' same-named apps apart, so every
@@ -335,13 +349,12 @@ async function collectLeftovers(
   // UI. One exception (vendor-prefix confirmation): a hit one level BELOW a
   // directory named after the app's vendor (`…/Application Support/Google/Chrome`
   // for Google Chrome) is confirmed by the vendor path prefix and reported as
-  // a certain match. KNOWN MISS (documented in the result's `notes`): nesting
-  // deeper than one vendor level, or a renamed child (e.g. `…/Google/Drive`
-  // for "Google Drive"), is not matched.
+  // a certain match.
   const hints = vendorHints(bundleId, displayName);
   for (const dir of ['Application Support', 'Caches', 'Logs']) {
     await matchInDir(L(dir), dir, (n) => names.has(n.toLowerCase()), { nameOnly: true });
-    // Vendor-named dir: confirm matches one level inside it.
+    // Vendor-named dir: confirm matches one level inside it (both full name
+    // and vendor-stripped name, e.g. "Google Chrome" inside "Google/" → "Chrome").
     let vendorEntries: string[];
     try {
       vendorEntries = await fsp.readdir(L(dir));
@@ -349,7 +362,15 @@ async function collectLeftovers(
       continue;
     }
     for (const entry of vendorEntries) {
-      if (!hints.includes(entry.toLowerCase()) || entry.startsWith('.')) continue;
+      const vendorLower = entry.toLowerCase();
+      if (!hints.includes(vendorLower) || entry.startsWith('.')) continue;
+      const nestedNames = new Set<string>(names);
+      for (const base of names) {
+        if (base.startsWith(vendorLower + ' ')) {
+          const stripped = base.slice(vendorLower.length + 1).trim();
+          if (stripped) nestedNames.add(stripped);
+        }
+      }
       const nested = path.join(L(dir), entry);
       let inner: string[];
       try {
@@ -358,7 +379,7 @@ async function collectLeftovers(
         continue; // file, or unreadable dir — nothing to match inside
       }
       for (const n of inner) {
-        if (names.has(n.toLowerCase())) out.push({ path: path.join(nested, n), category: dir });
+        if (nestedNames.has(n.toLowerCase())) out.push({ path: path.join(nested, n), category: dir });
       }
     }
   }
@@ -370,6 +391,14 @@ async function collectLeftovers(
 
 /** Register a path as a scan root and return its size once the scan settles. */
 async function registerAndSize(target: string): Promise<number> {
+  // Never startScan a symlink: startScan realpath-resolves roots, which would
+  // authorize deletion of the symlink's target tree outside ~/Library.
+  try {
+    const st = await fsp.lstat(target);
+    if (st.isSymbolicLink()) return 0;
+  } catch {
+    return 0;
+  }
   let scan;
   try {
     // Internal utility scans (sizing + delete authorization for the uninstall
@@ -383,6 +412,13 @@ async function registerAndSize(target: string): Promise<number> {
   const deadline = Date.now() + 45000; // generous cap for large bundles
   while (scan.status === 'running' && Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 60));
+  }
+  if (scan.status === 'running') {
+    scan.cancelled = true;
+    scan.status = 'error';
+    scan.error = 'timed out';
+    scan.finishedAt = Date.now();
+    return 0;
   }
   return scan.root ? scan.root.size : 0;
 }
@@ -398,17 +434,15 @@ export async function findLeftovers(appPath: string): Promise<AppLeftoversResult
 
   const candidates = await collectLeftovers(meta.bundleId, meta.name, fileBase);
 
-  // Register + size the bundle and each leftover. DELETE /api/files only
-  // authorizes COMPLETED scans, so registerAndSize awaits each scan settling
-  // (and gives us accurate sizes in the same pass).
+  // Register + size the bundle and each leftover with bounded concurrency so
+  // large apps stay within diskScanner's concurrent scan cap.
   const targets = [appPath, ...candidates.map((c) => c.path)];
-  const sizes = await Promise.all(targets.map(registerAndSize));
+  const sizes = await mapPool(targets, 4, registerAndSize);
 
   const appSize = sizes[0];
   // `uncertain` is added at the object level (AppLeftover in models/types.ts is
-  // shared): name-only matches could belong to an unrelated same-named app, so
-  // the UI must ask before treating them as this app's data. Bundle-id and
-  // vendor-prefix-confirmed matches stay flag-free = certain.
+  // shared): name-only and Group Container matches could belong to a sibling
+  // app, so the UI asks before treating them as this app's data.
   const leftovers: AppLeftover[] = candidates.map((c, i) => {
     const item: AppLeftover & { uncertain?: boolean } = {
       name: path.basename(c.path),

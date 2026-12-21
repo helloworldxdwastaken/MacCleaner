@@ -40,4 +40,26 @@ contextBridge.exposeInMainWorld('treemapDesktop', {
   setAutoUpdates(on) {
     ipcRenderer.send('updates:set', on === true);
   },
+  /** In-app self-update popup: status, manual check, download, quit-and-install. */
+  getUpdateState() {
+    return ipcRenderer.invoke('updates:status');
+  },
+  checkForUpdates() {
+    return ipcRenderer.invoke('updates:check');
+  },
+  downloadUpdate() {
+    return ipcRenderer.invoke('updates:download');
+  },
+  installUpdate() {
+    return ipcRenderer.invoke('updates:install');
+  },
+  skipUpdateVersion(version) {
+    return ipcRenderer.invoke('updates:skip', typeof version === 'string' ? version : '');
+  },
+  openUpdateRelease() {
+    return ipcRenderer.invoke('updates:open-release');
+  },
+  onUpdateState(callback) {
+    ipcRenderer.on('updates:state', (_event, state) => callback(state));
+  },
 });

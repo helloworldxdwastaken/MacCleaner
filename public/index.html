@@ -555,6 +555,7 @@ main { padding: 16px 28px 48px; max-width: 1680px; margin: 0 0 0 242px; position
   backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
   animation: fadeIn var(--dur-2) var(--ease); }
 .modal-backdrop.open { display: flex; }
+#permModal, #confirmModal { z-index: 120; }
 .fc-item { display: flex; align-items: center; gap: 12px; padding: 13px 15px; border: 1px solid var(--hairline);
   border-radius: 12px; background: var(--surface-1); cursor: pointer; margin: 0;
   transition: background var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease); }
@@ -639,6 +640,55 @@ main { padding: 16px 28px 48px; max-width: 1680px; margin: 0 0 0 242px; position
 .sysjunk-size { flex: none; text-align: right; font-variant-numeric: tabular-nums; min-width: 84px; }
 .sysjunk-size strong { display: block; font-size: 13px; font-weight: 600; color: var(--text-1); }
 .sysjunk-size small { display: block; font-size: 11px; color: var(--text-3); }
+/* ── App self-update popup modal & sidebar badge ── */
+.side-update-btn { display: flex; align-items: center; gap: 8px; width: 100%; margin: 8px 0 6px; padding: 8px 11px;
+  border-radius: 10px; border: 1px solid color-mix(in srgb, #26D085 45%, transparent);
+  background: linear-gradient(135deg, color-mix(in srgb, #0EAE8C 22%, transparent), color-mix(in srgb, #147EFB 16%, transparent));
+  color: var(--text-1); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; text-align: left;
+  transition: transform var(--dur-1) var(--ease), border-color var(--dur-1) var(--ease), background var(--dur-1) var(--ease); }
+.side-update-btn:hover { transform: translateY(-1px); border-color: #26D085;
+  background: linear-gradient(135deg, color-mix(in srgb, #0EAE8C 32%, transparent), color-mix(in srgb, #147EFB 22%, transparent)); }
+.side-update-btn .ic { color: #26D085; flex: none; }
+.side-update-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.upd-modal { width: 540px; max-width: 94vw; overflow: hidden; }
+.upd-hero { position: relative; width: 100%; aspect-ratio: 16 / 9; overflow: hidden;
+  background: #061822; border-bottom: 1px solid var(--hairline); flex: none; }
+.upd-hero img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.upd-hero::after { content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(to bottom, rgba(5,14,22,0.12) 0%, rgba(5,14,22,0) 45%, rgba(9,16,26,0.72) 100%); }
+.upd-hero-top { position: absolute; top: 12px; left: 14px; right: 12px; z-index: 2;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.upd-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+  font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase;
+  color: #eafff5; background: rgba(14,174,140,0.88); backdrop-filter: blur(10px);
+  border: 1px solid rgba(255,255,255,0.22); box-shadow: 0 4px 14px rgba(0,0,0,0.3); }
+.upd-hero .close-x { background: rgba(12,18,28,0.62); color: #fff; border: 1px solid rgba(255,255,255,0.16);
+  backdrop-filter: blur(10px); }
+.upd-hero .close-x:hover { background: rgba(12,18,28,0.84); }
+.upd-modal-body { padding: 18px 22px 14px; display: flex; flex-direction: column; gap: 11px; overflow-y: auto; }
+.upd-title { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.3px; color: var(--text-1); }
+.upd-sub { margin: -4px 0 0; font-size: 13px; color: var(--text-3); }
+.upd-notes { margin: 0; padding: 0 0 0 18px; display: flex; flex-direction: column; gap: 6px;
+  max-height: 146px; overflow-y: auto; font-size: 13px; line-height: 1.45; color: var(--text-2); }
+.upd-notes li::marker { color: #26D085; }
+.upd-prog { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 11px;
+  background: var(--surface-1); border: 1px solid var(--hairline); }
+.upd-prog-bar { height: 7px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+.upd-prog-fill { height: 100%; width: 0%; border-radius: 999px;
+  background: linear-gradient(90deg, #0EAE8C, #26D085, #38bdf8); transition: width 0.18s linear; }
+.upd-prog-bar.indeterminate .upd-prog-fill { width: 42%; animation: updIndet 1.2s ease-in-out infinite; }
+@keyframes updIndet { 0% { transform: translateX(-110%); } 100% { transform: translateX(260%); } }
+.upd-prog-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-3);
+  font-variant-numeric: tabular-nums; gap: 8px; }
+.upd-callout { font-size: 12.5px; line-height: 1.45; padding: 9px 12px; border-radius: 10px;
+  background: var(--surface-1); border: 1px solid var(--hairline); color: var(--text-2); }
+.upd-callout.warn { border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--text-1); }
+.upd-callout.err { border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+  background: var(--danger-soft); color: var(--text-1); }
+.upd-skip-btn { border: none; background: none; color: var(--text-3); font: inherit; font-size: 12.5px;
+  cursor: pointer; padding: 4px 2px; text-decoration: underline; text-underline-offset: 2px; }
+.upd-skip-btn:hover { color: var(--text-1); }
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 .modal { width: 660px; max-width: 92vw; max-height: 84vh; display: flex; flex-direction: column;
   animation: sheetIn var(--dur-3) var(--ease); background: var(--glass-strong);
@@ -1289,6 +1339,7 @@ input[type="text"]:focus-visible, input[type="number"]:focus-visible, select:foc
     <button class="side-item" data-view="privacy"><img class="s3d" src="/assets/icon-privacy-64.png" alt="" width="22" height="22">Privacy</button>
   </div>
 
+  <button class="side-update-btn" id="sideUpdateBtn" hidden><span data-icon="download" data-size="14"></span><span id="sideUpdateLabel">Update available</span></button>
   <div class="side-footer">
     <button class="side-item side-settings" id="settingsBtn" aria-label="Preferences"><img class="s3d" src="/assets/icon-settings-64.png" alt="" width="20" height="20"><span data-i18n="prefs">Preferences</span></button>
     <span id="headerSpin" aria-hidden="true"></span>
@@ -1825,6 +1876,38 @@ input[type="text"]:focus-visible, input[type="number"]:focus-visible, select:foc
   </div>
 </div>
 
+<!-- ═══════════ App self-update popup ═══════════ -->
+<div class="modal-backdrop" id="updateModal" role="dialog" aria-modal="true" aria-labelledby="updModalTitle">
+  <div class="modal upd-modal">
+    <div class="upd-hero">
+      <img src="/assets/update-hero.jpg" alt="MacCleaner running on a macOS desktop">
+      <div class="upd-hero-top">
+        <span class="upd-pill" id="updModalPill">New update</span>
+        <button class="close-x" id="updModalClose" data-close="updateModal" aria-label="Close"><span data-icon="x"></span></button>
+      </div>
+    </div>
+    <div class="upd-modal-body">
+      <h3 class="upd-title" id="updModalTitle">A new MacCleaner update is available</h3>
+      <p class="upd-sub" id="updModalSub"></p>
+      <ul class="upd-notes" id="updModalNotes" hidden></ul>
+      <div class="upd-prog" id="updModalProg" hidden>
+        <div class="upd-prog-bar" id="updModalProgBar"><div class="upd-prog-fill" id="updModalProgFill"></div></div>
+        <div class="upd-prog-meta">
+          <span id="updModalProgStage">Downloading update…</span>
+          <span id="updModalProgPct">0%</span>
+        </div>
+      </div>
+      <div class="upd-callout" id="updModalCallout" hidden></div>
+    </div>
+    <div class="modal-foot">
+      <button class="upd-skip-btn" id="updModalSkipBtn">Skip this version</button>
+      <div style="flex:1"></div>
+      <button class="btn" id="updModalLaterBtn" data-close="updateModal">Later</button>
+      <button class="btn btn-primary" id="updModalPrimaryBtn"><span data-icon="download"></span>Download &amp; Install</button>
+    </div>
+  </div>
+</div>
+
 <!-- ═══════════ Settings modal ═══════════ -->
 <div class="modal-backdrop" id="onboardModal" role="dialog" aria-modal="true" aria-labelledby="onboardTitle">
   <div class="modal" style="width:560px;">
@@ -1856,11 +1939,15 @@ input[type="text"]:focus-visible, input[type="number"]:focus-visible, select:foc
       </nav>
       <div class="prefs-content">
         <div class="prefs-pane" data-pane="general">
-          <div id="swUpdatesSection" hidden>
+          <div id="swUpdatesSection">
             <div class="set-h"><span data-icon="refresh"></span><span data-i18n="swUpdates">Software updates</span></div>
             <div class="mnt-row" id="swUpdatesRow" hidden>
               <div class="mnt-text"><b data-i18n="swUpdates">Software updates</b><span data-i18n="swUpdatesDesc">Fetch updates automatically from GitHub. You get a notification to download and install, then restart to update.</span></div>
               <label class="switch"><input type="checkbox" id="swUpdatesToggle" aria-label="Software updates" checked><span class="track"></span></label>
+            </div>
+            <div class="mnt-row" id="swUpdatesCheckRow">
+              <div class="mnt-text"><b>Check for MacCleaner updates</b><span id="swUpdatesStatus">Automatically checks GitHub Releases for new versions.</span></div>
+              <button class="btn" id="swUpdatesCheckBtn"><span data-icon="refresh"></span>Check now</button>
             </div>
           </div>
           <div class="set-h"><span data-icon="globe"></span><span data-i18n="language">Language</span></div>
@@ -2627,6 +2714,7 @@ $('onboardDone').addEventListener('click', () => {
   try { localStorage.setItem('mc-onboarded', '1'); } catch { /* ignore */ }
   saveUiPrefs({ onboarded: true });
   closeModal('onboardModal');
+  if (typeof maybeShowPendingUpdate === 'function') maybeShowPendingUpdate();
 });
 
 async function loadPrivacyFda() {
@@ -5924,8 +6012,10 @@ setInterval(async () => {
 
 /* ───────────────────────────── Modal plumbing ───────────────────────────── */
 function closeModal(id) {
+  if (id === 'updateModal' && typeof appUpdate !== 'undefined' && appUpdate.state?.status === 'installing') return;
   $(id).classList.remove('open');
   if (id === 'permModal') resolvePerm(false);
+  if (id === 'onboardModal' && typeof maybeShowPendingUpdate === 'function') maybeShowPendingUpdate();
 }
 document.querySelectorAll('[data-close]').forEach(b =>
   b.addEventListener('click', () => closeModal(b.dataset.close)));
@@ -6566,13 +6656,12 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape') {
-    const openModal = document.querySelector('.modal-backdrop.open');
-    if (openModal) {
-      openModal.classList.remove('open');
-      // #permModal's promise flow must resolve on Escape too, or the awaiting
-      // caller (confirmPermanent → fastCleanRun / confirmUncertainCask) leaks
-      // its pending promise and the swapped modal chrome.
-      if (openModal.id === 'permModal') resolvePerm(false);
+    const openModals = [...document.querySelectorAll('.modal-backdrop.open')];
+    if (openModals.length) {
+      const topModal =
+        openModals.find((m) => m.id === 'permModal' || m.id === 'confirmModal') ||
+        openModals[openModals.length - 1];
+      closeModal(topModal.id);
       return;
     }
     if ($('ctxMenu').style.display === 'block') { hideCtxMenu(); return; }
@@ -6636,11 +6725,356 @@ switchView('dashboard'); // → loadDashboard → loadSystem (single guarded fet
 fanPollAdjust(); // start the live temp/fan poller (Fans view only)
 dashPollAdjust(); // start the live CPU/RAM/battery poller (Dashboard + Performance)
 
-/* Software-updates toggle (Electron only — the browser build has no updater). */
+/* ───────────────────────────── App Self-Update Popup ───────────────────────────── */
+const appUpdate = {
+  state: null,
+  autoShownVersion: null,
+  readyShownVersion: null,
+  lastUpToDateCheckedAt: 0,
+  pendingAutoShow: false,
+  webChecking: false,
+};
+
+function isAppBusyForQuit() {
+  return !!(
+    state.scanning ||
+    (state.fastclean && state.fastclean.cleaning) ||
+    (state.sysJunk && state.sysJunk.cleaning)
+  );
+}
+
+function getWebSkippedVersion() {
+  try { return localStorage.getItem('mc-skip-ver') || null; } catch { return null; }
+}
+function setWebSkippedVersion(v) {
+  try {
+    if (v) localStorage.setItem('mc-skip-ver', v);
+    else localStorage.removeItem('mc-skip-ver');
+  } catch { /* private mode */ }
+}
+
+function openUpdateModal() {
+  const s = appUpdate.state;
+  if (!s || !s.version) return;
+  closeModal('settingsModal');
+  renderAppUpdateUi();
+  $('updateModal')?.classList.add('open');
+}
+
+function maybeShowPendingUpdate() {
+  if (!appUpdate.pendingAutoShow) return;
+  const s = appUpdate.state;
+  if (!s || !s.version) { appUpdate.pendingAutoShow = false; return; }
+  if ($('onboardModal')?.classList.contains('open')) return;
+  appUpdate.pendingAutoShow = false;
+  appUpdate.autoShownVersion = s.version;
+  openUpdateModal();
+}
+
+function renderAppUpdateUi() {
+  const s = appUpdate.state;
+  const sideBtn = $('sideUpdateBtn');
+  const sideLbl = $('sideUpdateLabel');
+  const prefStatus = $('swUpdatesStatus');
+  const prefBtn = $('swUpdatesCheckBtn');
+
+  if (prefBtn) {
+    const checking = !!(s && s.status === 'checking') || appUpdate.webChecking;
+    prefBtn.disabled = checking;
+    prefBtn.innerHTML = checking
+      ? icon('loader', 14, REDUCED ? '' : 'spin') + 'Checking…'
+      : icon('refresh', 14) + 'Check now';
+  }
+
+  if (prefStatus && s) {
+    if (s.status === 'checking') prefStatus.textContent = 'Checking GitHub Releases…';
+    else if (s.status === 'up-to-date') prefStatus.textContent = `MacCleaner v${s.currentVersion} is up to date.`;
+    else if (s.status === 'available' && s.version) prefStatus.textContent = `MacCleaner v${s.version} is available (installed: v${s.currentVersion}).`;
+    else if (s.status === 'downloading') prefStatus.textContent = `Downloading MacCleaner v${s.version || ''}…`;
+    else if (s.status === 'ready' && s.version) prefStatus.textContent = `MacCleaner v${s.version} is ready to install.`;
+    else if (s.status === 'error' && s.error) prefStatus.textContent = s.error;
+  }
+
+  if (sideBtn && sideLbl) {
+    const showPill = !!(s && s.version && ['available', 'downloading', 'ready'].includes(s.status));
+    sideBtn.hidden = !showPill;
+    if (showPill) {
+      if (s.status === 'ready') sideLbl.textContent = `Install v${s.version}`;
+      else if (s.status === 'downloading') {
+        const pct = s.progress && typeof s.progress.percent === 'number' ? ` ${s.progress.percent}%` : '';
+        sideLbl.textContent = `Updating…${pct}`;
+      } else {
+        sideLbl.textContent = `Update v${s.version}`;
+      }
+    }
+  }
+
+  if (!s || !s.version) return;
+
+  const pill = $('updModalPill');
+  const title = $('updModalTitle');
+  const sub = $('updModalSub');
+  const notes = $('updModalNotes');
+  const prog = $('updModalProg');
+  const progBar = $('updModalProgBar');
+  const progFill = $('updModalProgFill');
+  const progStage = $('updModalProgStage');
+  const progPct = $('updModalProgPct');
+  const callout = $('updModalCallout');
+  const skipBtn = $('updModalSkipBtn');
+  const laterBtn = $('updModalLaterBtn');
+  const closeBtn = $('updModalClose');
+  const primaryBtn = $('updModalPrimaryBtn');
+
+  if (pill) {
+    if (s.status === 'ready') pill.textContent = `Ready · v${s.version}`;
+    else if (s.status === 'downloading') pill.textContent = `Downloading · v${s.version}`;
+    else if (s.status === 'installing') pill.textContent = 'Installing…';
+    else pill.textContent = `New update · v${s.version}`;
+  }
+  if (title) {
+    if (s.status === 'ready') title.textContent = `MacCleaner v${s.version} is ready to install`;
+    else if (s.status === 'installing') title.textContent = `Installing MacCleaner v${s.version}…`;
+    else title.textContent = `MacCleaner v${s.version} is available`;
+  }
+  if (sub) {
+    sub.textContent = `You're currently running v${s.currentVersion}.`;
+  }
+  if (notes) {
+    const list = Array.isArray(s.highlights) ? s.highlights : [];
+    if (list.length) {
+      notes.hidden = false;
+      notes.innerHTML = list.map((line) => `<li>${escapeHtml(line)}</li>`).join('');
+    } else {
+      notes.hidden = true;
+      notes.innerHTML = '';
+    }
+  }
+
+  const showProg = s.status === 'downloading' || s.status === 'installing';
+  if (prog) prog.hidden = !showProg;
+  if (showProg && progBar && progFill && progStage && progPct) {
+    const p = s.progress || {};
+    const stage = s.status === 'installing' ? 'installing' : (p.stage || 'downloading');
+    const indet = stage !== 'downloading' || !p.total;
+    progBar.classList.toggle('indeterminate', indet);
+    progFill.style.width = indet ? '' : `${Math.max(2, Math.min(100, p.percent || 0))}%`;
+    if (stage === 'verifying') {
+      progStage.textContent = 'Verifying download integrity…';
+      progPct.textContent = '';
+    } else if (stage === 'extracting') {
+      progStage.textContent = 'Preparing updated app…';
+      progPct.textContent = '';
+    } else if (stage === 'installing') {
+      progStage.textContent = 'Quitting MacCleaner and installing…';
+      progPct.textContent = '';
+    } else {
+      const detail = p.total > 0 ? ` (${formatBytes(p.transferred || 0)} / ${formatBytes(p.total)})` : '';
+      progStage.textContent = `Downloading update…${detail}`;
+      progPct.textContent = p.total > 0 ? `${Math.round(p.percent || 0)}%` : '';
+    }
+  }
+
+  if (callout) {
+    callout.classList.remove('warn', 'err');
+    if (s.error) {
+      callout.hidden = false;
+      callout.classList.add('err');
+      callout.textContent = s.error;
+    } else if (s.status === 'ready') {
+      callout.hidden = false;
+      if (isAppBusyForQuit()) {
+        callout.classList.add('warn');
+        callout.textContent = 'A scan or cleanup is currently running. Wait for it to finish, or click Quit & Install to stop it and apply the update now.';
+      } else {
+        callout.textContent = `MacCleaner will quit to install v${s.version} and reopen automatically.`;
+      }
+    } else if (s.status === 'available' && s.mode !== 'external') {
+      callout.hidden = false;
+      callout.textContent = 'Downloads automatically and asks before quitting MacCleaner to finish installing.';
+    } else if (s.bundleNote) {
+      callout.hidden = false;
+      callout.classList.add('warn');
+      callout.textContent = s.bundleNote;
+    } else {
+      callout.hidden = true;
+      callout.textContent = '';
+    }
+  }
+
+  const installing = s.status === 'installing';
+  if (skipBtn) skipBtn.hidden = s.status !== 'available';
+  if (laterBtn) laterBtn.disabled = installing;
+  if (closeBtn) closeBtn.disabled = installing;
+
+  if (primaryBtn) {
+    if (s.status === 'downloading') {
+      const stage = s.progress && s.progress.stage;
+      const lbl = stage === 'verifying' ? 'Verifying…' : stage === 'extracting' ? 'Preparing…' : 'Downloading…';
+      primaryBtn.disabled = true;
+      primaryBtn.innerHTML = icon('loader', 14, REDUCED ? '' : 'spin') + lbl;
+    } else if (s.status === 'ready') {
+      primaryBtn.disabled = false;
+      primaryBtn.innerHTML = icon('download', 14) + 'Quit & Install';
+    } else if (s.status === 'installing') {
+      primaryBtn.disabled = true;
+      primaryBtn.innerHTML = icon('loader', 14, REDUCED ? '' : 'spin') + 'Restarting…';
+    } else if (s.mode === 'external') {
+      primaryBtn.disabled = false;
+      primaryBtn.innerHTML = icon('external', 14) + 'Open Download';
+    } else if (s.status === 'error') {
+      primaryBtn.disabled = false;
+      primaryBtn.innerHTML = icon('refresh', 14) + 'Try again';
+    } else {
+      primaryBtn.disabled = false;
+      primaryBtn.innerHTML = icon('download', 14) + 'Download & Install';
+    }
+  }
+}
+
+function applyAppUpdateState(nextState) {
+  if (!nextState || typeof nextState !== 'object') return;
+  appUpdate.state = nextState;
+  renderAppUpdateUi();
+
+  if (nextState.status === 'available' && nextState.version) {
+    const skipped = !nextState.manual && nextState.skippedVersion === nextState.version;
+    const shouldPop = nextState.manual || (!skipped && appUpdate.autoShownVersion !== nextState.version);
+    if (shouldPop) {
+      if ($('onboardModal')?.classList.contains('open')) {
+        appUpdate.pendingAutoShow = true;
+      } else {
+        appUpdate.autoShownVersion = nextState.version;
+        openUpdateModal();
+      }
+    }
+  } else if (nextState.status === 'ready' && nextState.version) {
+    if (appUpdate.readyShownVersion !== nextState.version) {
+      appUpdate.readyShownVersion = nextState.version;
+      openUpdateModal();
+    }
+  } else if (nextState.status === 'up-to-date' && nextState.manual) {
+    const stamp = nextState.checkedAt || Date.now();
+    if (appUpdate.lastUpToDateCheckedAt !== stamp) {
+      appUpdate.lastUpToDateCheckedAt = stamp;
+      toast(`MacCleaner v${nextState.currentVersion} is up to date.`);
+    }
+  }
+}
+
+async function checkUpdatesWeb(manual = false) {
+  if (appUpdate.webChecking) return;
+  appUpdate.webChecking = true;
+  renderAppUpdateUi();
+  try {
+    const r = await api(`/api/system/update-check${manual ? '?force=1' : ''}`);
+    if (r && r.available && r.latestVersion) {
+      applyAppUpdateState({
+        status: 'available',
+        currentVersion: r.currentVersion || '',
+        version: r.latestVersion,
+        releaseName: r.releaseName || `MacCleaner v${r.latestVersion}`,
+        releaseUrl: r.releaseUrl || null,
+        highlights: Array.isArray(r.highlights) ? r.highlights : [],
+        publishedAt: r.publishedAt || null,
+        mode: 'external',
+        bundleNote: 'Download the latest desktop installer from GitHub Releases to update.',
+        progress: null,
+        error: null,
+        skippedVersion: getWebSkippedVersion(),
+        manual,
+        checkedAt: (r && r.checkedAt) || Date.now(),
+      });
+    } else if (manual) {
+      applyAppUpdateState({
+        status: 'up-to-date',
+        currentVersion: (r && r.currentVersion) || '',
+        version: null,
+        manual: true,
+        checkedAt: (r && r.checkedAt) || Date.now(),
+      });
+    }
+  } catch (err) {
+    if (manual) {
+      toast('Could not check for updates: ' + ((err && err.message) || 'Network error'), 'error');
+    }
+  } finally {
+    appUpdate.webChecking = false;
+    renderAppUpdateUi();
+  }
+}
+
+$('sideUpdateBtn')?.addEventListener('click', () => openUpdateModal());
+
+$('updModalSkipBtn')?.addEventListener('click', async () => {
+  const s = appUpdate.state;
+  if (!s || !s.version) return;
+  if (window.treemapDesktop?.skipUpdateVersion) {
+    const updated = await window.treemapDesktop.skipUpdateVersion(s.version).catch(() => null);
+    if (updated) appUpdate.state = updated;
+  } else {
+    setWebSkippedVersion(s.version);
+    appUpdate.state = { ...s, skippedVersion: s.version };
+  }
+  closeModal('updateModal');
+  renderAppUpdateUi();
+  toast(`Skipped MacCleaner v${s.version}. You can still update from Preferences.`);
+});
+
+$('updModalPrimaryBtn')?.addEventListener('click', async () => {
+  const s = appUpdate.state;
+  if (!s || !s.version) return;
+
+  if (s.mode === 'external') {
+    if (window.treemapDesktop?.openUpdateRelease) {
+      await window.treemapDesktop.openUpdateRelease().catch(() => {});
+    } else if (s.releaseUrl && /^https:\/\/github\.com\/helloworldxdwastaken\/MacCleaner\/releases\//.test(s.releaseUrl)) {
+      window.open(s.releaseUrl, '_blank', 'noopener,noreferrer');
+    }
+    return;
+  }
+
+  if (s.status === 'available' || s.status === 'error') {
+    if (window.treemapDesktop?.downloadUpdate) {
+      await window.treemapDesktop.downloadUpdate().catch(() => null);
+    }
+    return;
+  }
+
+  if (s.status === 'ready') {
+    if (isAppBusyForQuit()) {
+      const ok = await confirmPermanent(
+        `A scan or cleanup is currently running in MacCleaner. Quit now to install <b>v${escapeHtml(s.version)}</b>?`,
+        { title: 'Quit MacCleaner now?', okLabel: 'Quit & Install', okIcon: 'download', danger: true }
+      );
+      if (!ok) return;
+    }
+    if (window.treemapDesktop?.installUpdate) {
+      await window.treemapDesktop.installUpdate().catch(() => null);
+    }
+  }
+});
+
+$('swUpdatesCheckBtn')?.addEventListener('click', async () => {
+  const cur = appUpdate.state;
+  if (cur && cur.version && ['downloading', 'ready'].includes(cur.status)) {
+    openUpdateModal();
+    return;
+  }
+  if (window.treemapDesktop?.checkForUpdates) {
+    const next = await window.treemapDesktop.checkForUpdates().catch(() => null);
+    if (next && next.version && ['available', 'downloading', 'ready'].includes(next.status)) {
+      appUpdate.state = next;
+      openUpdateModal();
+    }
+  } else {
+    await checkUpdatesWeb(true);
+  }
+});
+
+/* Software-updates wiring: Electron IPC vs standalone web fallback. */
 if (window.treemapDesktop?.getAutoUpdates) {
-  const sec = $('swUpdatesSection');
   const row = $('swUpdatesRow');
-  if (sec) sec.hidden = false;
   if (row) {
     row.hidden = false;
     window.treemapDesktop.getAutoUpdates().then((on) => {
@@ -6649,6 +7083,17 @@ if (window.treemapDesktop?.getAutoUpdates) {
     $('swUpdatesToggle').addEventListener('change', (e) =>
       window.treemapDesktop.setAutoUpdates(e.target.checked));
   }
+  if (window.treemapDesktop.onUpdateState) {
+    window.treemapDesktop.onUpdateState((s) => applyAppUpdateState(s));
+  }
+  if (window.treemapDesktop.getUpdateState) {
+    window.treemapDesktop.getUpdateState().then((s) => {
+      if (s) applyAppUpdateState(s);
+    }).catch(() => {});
+  }
+} else {
+  // Standalone browser mode: quietly check GitHub Releases shortly after boot.
+  setTimeout(() => { checkUpdatesWeb(false).catch(() => {}); }, 4500);
 }
 
 </script>

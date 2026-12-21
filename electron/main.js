@@ -14,6 +14,8 @@
  *    there are logged and otherwise ignored.
  */
 const { app, BrowserWindow, Tray, Menu, Notification, shell, ipcMain, dialog, nativeImage, net, session } = require('electron');
+const { execFile, spawn } = require('child_process');
+const crypto = require('crypto');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -23,6 +25,20 @@ const { startServer } = require(path.join(__dirname, '..', 'dist', 'server.js'))
 const { onGrowthAlert } = require(path.join(__dirname, '..', 'dist', 'services', 'scheduler.js'));
 const { diskUsage } = require(path.join(__dirname, '..', 'dist', 'services', 'diskUsage.js'));
 const { formatBytes } = require(path.join(__dirname, '..', 'dist', 'utils', 'formatBytes.js'));
+const {
+  GH_REPO,
+  APP_BUNDLE_ID,
+  semverNewer,
+  isAllowedReleaseUrl,
+  isAllowedApiUrl,
+  isAllowedAssetUrl,
+  pickMacZipAsset,
+  pickLatestMacYmlAsset,
+  parseLatestMacYmlSha512,
+  extractReleaseHighlights,
+  detectMacAppBundle,
+  buildMacReplaceScript,
+} = require(path.join(__dirname, '..', 'dist', 'utils', 'updateUtils.js'));
 
 let running = null; // { server, port, shutdown }
 let mainWindow = null;
@@ -43,11 +59,6 @@ let trayIntervalMs = 0;
 let trayRefreshBusy = false;
 /** Paths handed to us before the window was ready (dock drops, CLI args). */
 const pendingScanPaths = [];
-
-/** True while the "update downloaded" dialog is on screen. electron-updater
- *  re-checks every 6h and can re-emit update-downloaded; without this guard
- *  identical dialogs stack (each one's OK could trigger quitAndInstall). */
-let updateDialogOpen = false;
 
 const TRAY_POLL_OK_MS = 15_000;
 const TRAY_POLL_BACKOFF_MS = 60_000;
@@ -104,7 +115,7 @@ ipcMain.handle('treemap:resolve-scan-path', (event, p) => {
   return toScannableDir(p);
 });
 
-/* Update-preference IPC (Preferences → General → Software updates). */
+/* Update-preference & in-app update popup IPC. */
 ipcMain.handle('updates:get', (event) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return false;
   return autoUpdatesEnabled();
@@ -112,11 +123,16 @@ ipcMain.handle('updates:get', (event) => {
 ipcMain.on('updates:set', (event, on) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) return;
   writeUpdatePrefs({ autoFetch: on === true });
+  pushUpdateState({ autoFetch: on === true, manual: false });
   if (on === true) {
     fallbackMode = false; // a rebuild may now be signed — try the real channel
     ghCheckedAt = 0;
-    setupAutoUpdates(); // re-arms the 6h cadence (guarded against re-entry)
+    setupAutoUpdates(); // re-arms the 4h cadence (guarded against re-entry)
   } else {
+    if (updateBootTimer) {
+      clearTimeout(updateBootTimer);
+      updateBootTimer = null;
+    }
     if (updateTimer) {
       clearInterval(updateTimer);
       updateTimer = null;
@@ -128,6 +144,36 @@ ipcMain.on('updates:set', (event, on) => {
       /* electron-updater optional */
     }
   }
+});
+ipcMain.handle('updates:status', (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return null;
+  return getPublicUpdateState();
+});
+ipcMain.handle('updates:check', async (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return null;
+  return await performUpdateCheck({ manual: true });
+});
+ipcMain.handle('updates:download', async (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return null;
+  return await downloadAvailableUpdate();
+});
+ipcMain.handle('updates:install', async (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return null;
+  return await installDownloadedUpdate();
+});
+ipcMain.handle('updates:skip', (event, version) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return null;
+  const clean = typeof version === 'string' ? version.trim().slice(0, 32) : '';
+  writeUpdatePrefs({ skippedVersion: clean || null });
+  pushUpdateState({ skippedVersion: clean || null, manual: false });
+  return getPublicUpdateState();
+});
+ipcMain.handle('updates:open-release', (event) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return false;
+  const url = updateState.releaseUrl || `https://github.com/${GH_REPO}/releases/latest`;
+  if (!isAllowedReleaseUrl(url)) return false;
+  shell.openExternal(url);
+  return true;
 });
 
 /* ─────────────────────────────── Window ─────────────────────────────── */
@@ -181,7 +227,14 @@ function createWindow(port) {
   // .on, not .once: a reload (Cmd+R) re-fires did-finish-load and paths can
   // arrive at any moment (dock drop while minimized). The flush is a no-op on
   // an empty queue, so firing it after every load costs nothing.
-  mainWindow.webContents.on('did-finish-load', flushPendingScans);
+  mainWindow.webContents.on('did-finish-load', () => {
+    flushPendingScans();
+    if (['available', 'downloading', 'ready', 'installing'].includes(updateState.status)) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('updates:state', getPublicUpdateState());
+      }
+    }
+  });
 
   // Never let the window navigate away from the local app — a compromised
   // renderer must not be able to load a remote page with the bridge attached.
@@ -509,18 +562,53 @@ function wireGrowthNotifications() {
 }
 
 /* ───────────────────────────── Auto-update ─────────────────────────────
-   Update channel: GitHub Releases (the repo is open source). Signed builds
-   get the full electron-updater flow — notification → "Download and install"
-   → downloaded → "Restart to update" → quitAndInstall. Unsigned (ad-hoc)
-   builds fall back to the GitHub Releases API: same notification, the click
-   opens the release page for a browser download (Squirrel.Mac refuses
-   unsigned updates, so a self-replace is impossible — fail closed). */
+   Update channel: GitHub Releases (open source).
+   - Auto-checks shortly after boot + every 4 hours when enabled in Preferences,
+     and pushes reactive `updates:state` updates to the renderer popup modal.
+   - On Windows and Developer-ID signed macOS builds, downloads and installs via
+     `electron-updater` (with live download progress + Quit & Install).
+   - On ad-hoc / unsigned macOS builds (where Squirrel.Mac refuses to install),
+     downloads the matching `-mac.zip` from GitHub Releases, cryptographically
+     verifies its SHA-512 hash against `latest-mac.yml`, verifies the extracted
+     `MacCleaner.app` bundle ID & version, then asks to quit, atomically swaps
+     the `.app` bundle, clears `com.apple.quarantine`, and relaunches! */
 
-const GH_REPO = 'helloworldxdwastaken/MacCleaner';
 const UPDATE_PREFS_FILE = 'updates.json';
-let updateTimer = null;          // 6h check cadence
-let updateDownloading = false;   // "Download and install" already clicked
-let ghCheckedAt = 0;             // fallback rate-limit (1 check / 6h)
+const UPDATE_CHECK_INTERVAL_MS = 4 * 3600_000;
+const UPDATE_MAX_ZIP_BYTES = 512 * 1024 * 1024;
+const UPDATE_MAX_REDIRECTS = 5;
+
+let updateBootTimer = null;
+let updateTimer = null;          // 4h check cadence
+let updateCheckInFlight = false;
+let updateDownloading = false;
+let ghCheckedAt = 0;
+let fallbackMode = false;
+let autoUpdaterWired = false;
+let macHasTeamIdCache = null;
+
+/** Internal download artifacts for the mac-zip self-replace path. */
+let pendingReleaseAssets = { zip: null, yml: null };
+let stagedInstall = null;        // { stagedApp, targetApp, stagingDir, version }
+
+/** Reactive update state mirrored to the renderer popup via `updates:state`. */
+const updateState = {
+  status: 'idle',               // 'idle'|'checking'|'available'|'downloading'|'ready'|'installing'|'up-to-date'|'error'
+  currentVersion: app.getVersion(),
+  version: null,
+  releaseName: null,
+  releaseUrl: null,
+  highlights: [],
+  publishedAt: null,
+  mode: 'external',             // 'electron-updater' | 'mac-zip' | 'external'
+  bundleNote: null,
+  progress: null,               // { percent, transferred, total, bytesPerSecond, stage }
+  error: null,
+  skippedVersion: null,
+  autoFetch: true,
+  manual: false,
+  checkedAt: 0,
+};
 
 function readUpdatePrefs() {
   try {
@@ -541,18 +629,47 @@ function writeUpdatePrefs(patch) {
 function autoUpdatesEnabled() {
   return readUpdatePrefs().autoFetch !== false; // default ON
 }
+function skippedUpdateVersion() {
+  const v = readUpdatePrefs().skippedVersion;
+  return typeof v === 'string' && v.trim() ? v.trim() : null;
+}
 
-function semverNewer(tag, current) {
-  const a = String(tag).replace(/^v/, '').split('.').map((n) => parseInt(n, 10) || 0);
-  const b = String(current).split('.').map((n) => parseInt(n, 10) || 0);
-  for (let i = 0; i < 3; i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
-  return false;
+function getPublicUpdateState() {
+  return {
+    ...updateState,
+    currentVersion: app.getVersion(),
+    autoFetch: autoUpdatesEnabled(),
+    skippedVersion: skippedUpdateVersion(),
+  };
+}
+
+function pushUpdateState(patch) {
+  if (patch && typeof patch === 'object') Object.assign(updateState, patch);
+  const snap = getPublicUpdateState();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('updates:state', snap);
+    } catch {
+      /* window closing */
+    }
+  }
+  return snap;
+}
+
+function cleanupStagedInstall() {
+  if (!stagedInstall) return;
+  const dir = stagedInstall.stagingDir;
+  stagedInstall = null;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    /* best effort */
+  }
 }
 
 function notifyUpdate(body, onClick) {
   if (!autoUpdatesEnabled()) return;
   if (!Notification.isSupported()) {
-    // Never auto-invoke onClick (which downloads or opens a browser) without user consent.
     console.log('[treemap] update notice:', body);
     return;
   }
@@ -564,165 +681,698 @@ function notifyUpdate(body, onClick) {
   n.show();
 }
 
-function isAllowedReleaseUrl(raw) {
-  let parsed;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    return false;
-  }
-  return (
-    parsed.protocol === 'https:' &&
-    parsed.hostname === 'github.com' &&
-    parsed.pathname.startsWith(`/${GH_REPO}/releases/`)
-  );
+function execFileAsync(cmd, args, timeoutMs = 60_000) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) reject(new Error((stderr || err.message || `${cmd} failed`).trim()));
+      else resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+    });
+  });
 }
 
-function checkGitHubReleases() {
-  if (!autoUpdatesEnabled()) return;
-  // Rate-limit: one API call per 6h cadence tick.
-  if (Date.now() - ghCheckedAt < 5 * 3600_000) return;
+/**
+ * Probe whether the running macOS `.app` bundle has a real Developer ID
+ * TeamIdentifier (required by Squirrel.Mac). Ad-hoc signed builds report
+ * `TeamIdentifier=not set` and use the verified `mac-zip` pipeline instead.
+ */
+async function hasMacDeveloperTeamId(appPath) {
+  if (process.platform !== 'darwin' || !appPath) return false;
+  if (macHasTeamIdCache !== null) return macHasTeamIdCache;
   try {
-    const req = net.request({
-      method: 'GET',
-      url: `https://api.github.com/repos/${GH_REPO}/releases/latest`,
-      headers: { 'User-Agent': 'MacCleaner-Updater', Accept: 'application/vnd.github+json' },
+    // codesign -dv writes signature details to stderr.
+    const out = await new Promise((resolve) => {
+      execFile('/usr/bin/codesign', ['-dv', appPath], { timeout: 6_000 }, (_err, stdout, stderr) => {
+        resolve(`${stdout || ''}\n${stderr || ''}`);
+      });
     });
-    const timer = setTimeout(() => {
-      try { req.abort(); } catch {}
-    }, 15_000);
-    timer.unref?.();
+    const m = out.match(/^TeamIdentifier=(.+)$/m);
+    macHasTeamIdCache = !!(m && m[1].trim() && m[1].trim().toLowerCase() !== 'not set');
+  } catch {
+    macHasTeamIdCache = false;
+  }
+  return macHasTeamIdCache;
+}
+
+/** Fetch a small HTTPS text/JSON payload via Electron `net.request` with strict host + redirect validation. */
+function fetchHttpsText(url, { maxBytes = 256 * 1024, timeoutMs = 15_000, validateUrl = null } = {}) {
+  return new Promise((resolve, reject) => {
+    if (validateUrl && !validateUrl(url)) {
+      return reject(new Error('Disallowed update URL'));
+    }
+    let settled = false;
+    let hops = 0;
+    let timer = null;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(val);
+    };
+    let req;
+    try {
+      req = net.request({
+        method: 'GET',
+        url,
+        redirect: 'manual',
+        headers: { 'User-Agent': 'MacCleaner-Updater', Accept: 'application/vnd.github+json, */*' },
+      });
+    } catch (err) {
+      return finish(err);
+    }
+    const bumpTimer = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        try { req.abort(); } catch {}
+        finish(new Error('Update request timed out'));
+      }, timeoutMs);
+      timer.unref?.();
+    };
+    bumpTimer();
+
+    req.on('redirect', (_statusCode, _method, redirectUrl) => {
+      hops += 1;
+      if (hops > UPDATE_MAX_REDIRECTS || !redirectUrl || (validateUrl && !validateUrl(redirectUrl))) {
+        try { req.abort(); } catch {}
+        return finish(new Error('Blocked redirect to unexpected update host'));
+      }
+      bumpTimer();
+      try {
+        req.followRedirect();
+      } catch (err) {
+        finish(err);
+      }
+    });
+
     req.on('response', (res) => {
+      bumpTimer();
       if (res.statusCode !== 200) {
-        clearTimeout(timer);
         res.on('data', () => {});
         res.on('end', () => {});
-        return;
+        return finish(new Error(`GitHub returned HTTP ${res.statusCode}`));
       }
       const chunks = [];
       let total = 0;
-      const MAX_BYTES = 256 * 1024;
       res.on('data', (c) => {
+        bumpTimer();
         const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
         total += buf.byteLength;
-        if (total <= MAX_BYTES) chunks.push(buf);
+        if (total > maxBytes) {
+          try { req.abort(); } catch {}
+          return finish(new Error('Update response exceeded size limit'));
+        }
+        chunks.push(buf);
       });
-      res.on('error', () => { clearTimeout(timer); });
-      res.on('end', () => {
-        clearTimeout(timer);
-        if (total > MAX_BYTES) return;
-        ghCheckedAt = Date.now();
-        try {
-          const rel = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          const version = String(rel.tag_name || '').replace(/^v/, '');
-          if (!semverNewer(version, app.getVersion())) return;
-          const url = typeof rel.html_url === 'string' ? rel.html_url : '';
-          if (!isAllowedReleaseUrl(url)) return;
-          notifyUpdate(
-            `Version ${version} is available — download and install from GitHub.`,
-            () => { shell.openExternal(url); }
-          );
-        } catch {
-          /* malformed release payload — wait for the next tick */
+      res.on('aborted', () => finish(new Error('Update response aborted')));
+      res.on('error', (err) => finish(err));
+      res.on('end', () => finish(null, Buffer.concat(chunks).toString('utf8')));
+    });
+    req.on('error', (err) => finish(err));
+    req.end();
+  });
+}
+
+/** Stream-download an allowlisted release asset to disk while computing Base64 SHA-512. */
+function downloadAssetToFile(url, destPath, expectedSize, onProgress) {
+  return new Promise((resolve, reject) => {
+    if (!isAllowedAssetUrl(url)) {
+      return reject(new Error('Disallowed download URL'));
+    }
+    let settled = false;
+    let outStream = null;
+    let hops = 0;
+    const hash = crypto.createHash('sha512');
+    let transferred = 0;
+    let total = expectedSize > 0 ? expectedSize : 0;
+    let lastTickAt = 0;
+    let lastTickBytes = 0;
+    let idleTimer = null;
+
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      if (err) {
+        if (outStream) {
+          try { outStream.destroy(); } catch {}
+        }
+        reject(err);
+      } else {
+        resolve(val);
+      }
+    };
+
+    let req;
+    try {
+      req = net.request({
+        method: 'GET',
+        url,
+        redirect: 'manual',
+        headers: { 'User-Agent': 'MacCleaner-Updater', Accept: 'application/octet-stream' },
+      });
+    } catch (err) {
+      return finish(err);
+    }
+
+    const bumpIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        try { req.abort(); } catch {}
+        finish(new Error('Update download timed out'));
+      }, 30_000);
+      idleTimer.unref?.();
+    };
+    bumpIdle();
+
+    req.on('redirect', (_code, _method, redirectUrl) => {
+      hops += 1;
+      if (hops > UPDATE_MAX_REDIRECTS || !redirectUrl || !isAllowedAssetUrl(redirectUrl)) {
+        try { req.abort(); } catch {}
+        return finish(new Error('Blocked redirect to unexpected download host'));
+      }
+      bumpIdle();
+      try {
+        req.followRedirect();
+      } catch (err) {
+        finish(err);
+      }
+    });
+
+    req.on('response', (res) => {
+      bumpIdle();
+      if (res.statusCode !== 200) {
+        res.on('data', () => {});
+        res.on('end', () => {});
+        return finish(new Error(`Download failed with HTTP ${res.statusCode}`));
+      }
+      const cl = res.headers['content-length'];
+      const parsedCl = parseInt(Array.isArray(cl) ? cl[0] : cl, 10);
+      if (Number.isFinite(parsedCl) && parsedCl > 0) total = parsedCl;
+      if (total > UPDATE_MAX_ZIP_BYTES) {
+        try { req.abort(); } catch {}
+        return finish(new Error('Update archive exceeds maximum allowed size'));
+      }
+
+      outStream = fs.createWriteStream(destPath, { mode: 0o600 });
+      outStream.on('error', (err) => {
+        try { req.abort(); } catch {}
+        finish(err);
+      });
+
+      res.on('data', (chunk) => {
+        bumpIdle();
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        transferred += buf.byteLength;
+        if (transferred > UPDATE_MAX_ZIP_BYTES) {
+          try { req.abort(); } catch {}
+          return finish(new Error('Update archive exceeds maximum allowed size'));
+        }
+        hash.update(buf);
+        outStream.write(buf);
+        const now = Date.now();
+        if (now - lastTickAt >= 180) {
+          const dt = Math.max(0.05, (now - lastTickAt) / 1000);
+          const bps = Math.round((transferred - lastTickBytes) / dt);
+          lastTickAt = now;
+          lastTickBytes = transferred;
+          const percent = total > 0 ? Math.min(99, Math.round((transferred / total) * 100)) : 0;
+          if (onProgress) onProgress({ percent, transferred, total, bytesPerSecond: bps, stage: 'downloading' });
         }
       });
+
+      res.on('aborted', () => finish(new Error('Update download interrupted')));
+      res.on('error', (err) => finish(err));
+      res.on('end', () => {
+        if (settled) return;
+        outStream.end(() => {
+          finish(null, { sha512: hash.digest('base64'), bytes: transferred });
+        });
+      });
     });
-    req.on('error', () => { clearTimeout(timer); });
+
+    req.on('error', (err) => finish(err));
     req.end();
+  });
+}
+
+function resolveInstallableMacBundle() {
+  const bundle = detectMacAppBundle(process.execPath);
+  if (!bundle.appPath) return bundle;
+  try {
+    const st = fs.lstatSync(bundle.appPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return { appPath: null, reason: 'Installed app bundle cannot be replaced because it is a symlink.' };
+    }
   } catch {
-    /* network unavailable — next tick */
+    return { appPath: null, reason: 'Could not verify installed app bundle on disk.' };
   }
+  return bundle;
+}
+
+function canUseVerifiedMacZip() {
+  if (process.platform !== 'darwin') return false;
+  if (!pendingReleaseAssets.zip || !pendingReleaseAssets.yml) return false;
+  return !!resolveInstallableMacBundle().appPath;
+}
+
+function getAutoUpdater() {
+  try {
+    return require('electron-updater').autoUpdater;
+  } catch {
+    return null;
+  }
+}
+
+function wireAutoUpdaterEvents(autoUpdater) {
+  if (!autoUpdater || autoUpdaterWired) return;
+  autoUpdaterWired = true;
+  autoUpdater.autoDownload = false;
+  autoUpdater.autoInstallOnAppQuit = false; // explicit Quit & Install via popup
+
+  for (const ev of ['update-available', 'download-progress', 'update-downloaded', 'error']) {
+    autoUpdater.removeAllListeners(ev);
+  }
+
+  autoUpdater.on('download-progress', (p) => {
+    if (updateState.mode !== 'electron-updater') return;
+    pushUpdateState({
+      status: 'downloading',
+      progress: {
+        percent: Math.min(99, Math.round(p.percent || 0)),
+        transferred: p.transferred || 0,
+        total: p.total || 0,
+        bytesPerSecond: p.bytesPerSecond || 0,
+        stage: 'downloading',
+      },
+      error: null,
+    });
+  });
+
+  autoUpdater.on('update-downloaded', (info) => {
+    if (updateState.mode !== 'electron-updater') return;
+    updateDownloading = false;
+    const version = (info && info.version) || updateState.version;
+    pushUpdateState({
+      status: 'ready',
+      version,
+      progress: { percent: 100, transferred: 0, total: 0, bytesPerSecond: 0, stage: 'ready' },
+      error: null,
+    });
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || !mainWindow.isFocused()) {
+      notifyUpdate(`Version ${version} is ready — open MacCleaner to quit and install.`);
+    }
+  });
+
+  autoUpdater.on('error', (err) => {
+    const msg = (err && (err.message || String(err))) || 'Update failed';
+    if (updateState.mode !== 'electron-updater') return;
+    if (/sign|signature|unsigned|staging|checksum/i.test(msg)) {
+      fallbackMode = true;
+      // On macOS, seamlessly degrade to verified mac-zip ONLY when both .zip and latest-mac.yml exist.
+      if (canUseVerifiedMacZip()) {
+        pushUpdateState({ mode: 'mac-zip', bundleNote: null });
+        if (updateDownloading) {
+          updateDownloading = false;
+          downloadAvailableUpdate().catch(() => {});
+        }
+        return;
+      }
+      updateDownloading = false;
+      pushUpdateState({ status: 'available', mode: 'external', progress: null, error: null });
+      return;
+    }
+    if (updateDownloading) {
+      updateDownloading = false;
+      pushUpdateState({ status: 'error', progress: null, error: msg });
+    } else {
+      console.error('[treemap] auto-update error:', msg);
+    }
+  });
+}
+
+async function performUpdateCheck({ manual = false } = {}) {
+  if (!manual && !autoUpdatesEnabled()) return getPublicUpdateState();
+  // Never interrupt an active download or ready-to-install update.
+  if (['downloading', 'ready', 'installing'].includes(updateState.status)) {
+    return getPublicUpdateState();
+  }
+  if (updateCheckInFlight) return getPublicUpdateState();
+  if (!manual && Date.now() - ghCheckedAt < UPDATE_CHECK_INTERVAL_MS - 60_000) {
+    return getPublicUpdateState();
+  }
+
+  updateCheckInFlight = true;
+  if (manual) pushUpdateState({ status: 'checking', error: null, manual: true });
+
+  try {
+    const rawJson = await fetchHttpsText(`https://api.github.com/repos/${GH_REPO}/releases/latest`, {
+      maxBytes: 256 * 1024,
+      timeoutMs: 15_000,
+      validateUrl: (u) => isAllowedApiUrl(u),
+    });
+    ghCheckedAt = Date.now();
+
+    const rel = JSON.parse(rawJson);
+    const version = String(rel.tag_name || '').replace(/^v/i, '').trim();
+    const releaseUrl = typeof rel.html_url === 'string' && isAllowedReleaseUrl(rel.html_url)
+      ? rel.html_url
+      : `https://github.com/${GH_REPO}/releases/latest`;
+    const releaseName = typeof rel.name === 'string' && rel.name.trim() ? rel.name.trim() : `MacCleaner v${version}`;
+    const highlights = extractReleaseHighlights(typeof rel.body === 'string' ? rel.body : '');
+    const publishedAt = typeof rel.published_at === 'string' ? rel.published_at : null;
+
+    if (!version || !semverNewer(version, app.getVersion())) {
+      pendingReleaseAssets = { zip: null, yml: null };
+      return pushUpdateState({
+        status: manual ? 'up-to-date' : 'idle',
+        version: null,
+        releaseName: null,
+        releaseUrl: null,
+        highlights: [],
+        publishedAt: null,
+        progress: null,
+        error: null,
+        manual,
+        checkedAt: Date.now(),
+      });
+    }
+
+    const zipAsset = process.platform === 'darwin' ? pickMacZipAsset(rel.assets, process.arch) : null;
+    const ymlAsset = process.platform === 'darwin' ? pickLatestMacYmlAsset(rel.assets) : null;
+    pendingReleaseAssets = { zip: zipAsset, yml: ymlAsset };
+
+    // Choose the cleanest working install path for this platform/build.
+    let mode = 'external';
+    let bundleNote = null;
+    const autoUpdater = app.isPackaged ? getAutoUpdater() : null;
+
+    if (process.platform === 'darwin') {
+      const bundle = resolveInstallableMacBundle();
+      const signed = bundle.appPath ? await hasMacDeveloperTeamId(bundle.appPath) : false;
+      if (autoUpdater && signed && !fallbackMode) {
+        wireAutoUpdaterEvents(autoUpdater);
+        try {
+          const checkRes = await autoUpdater.checkForUpdates();
+          const euVer = checkRes && checkRes.updateInfo && checkRes.updateInfo.version;
+          if (euVer && semverNewer(euVer, app.getVersion())) {
+            mode = 'electron-updater';
+          }
+        } catch {
+          fallbackMode = true;
+        }
+      }
+      if (mode !== 'electron-updater') {
+        if (bundle.appPath && zipAsset && ymlAsset) {
+          mode = 'mac-zip';
+        } else {
+          mode = 'external';
+          bundleNote = bundle.reason || (!ymlAsset && zipAsset ? 'Release checksum manifest (latest-mac.yml) is not yet published.' : null);
+        }
+      }
+    } else if (process.platform === 'win32' && autoUpdater && !fallbackMode) {
+      wireAutoUpdaterEvents(autoUpdater);
+      try {
+        const checkRes = await autoUpdater.checkForUpdates();
+        const euVer = checkRes && checkRes.updateInfo && checkRes.updateInfo.version;
+        if (euVer && semverNewer(euVer, app.getVersion())) {
+          mode = 'electron-updater';
+        }
+      } catch {
+        mode = 'external';
+      }
+    }
+
+    const snap = pushUpdateState({
+      status: 'available',
+      version,
+      releaseName,
+      releaseUrl,
+      highlights,
+      publishedAt,
+      mode,
+      bundleNote,
+      progress: null,
+      error: null,
+      manual,
+      checkedAt: Date.now(),
+    });
+
+    // If the window isn't visible/focused and user hasn't skipped this version,
+    // send an OS notification whose click brings the update popup to front.
+    const isSkipped = !manual && snap.skippedVersion === version;
+    if (!isSkipped && (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible() || !mainWindow.isFocused())) {
+      notifyUpdate(`Version ${version} is available — click to download and install.`);
+    }
+    return snap;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (manual) {
+      return pushUpdateState({
+        status: 'error',
+        error: `Could not check for updates: ${msg}`,
+        manual: true,
+        checkedAt: Date.now(),
+      });
+    }
+    return getPublicUpdateState();
+  } finally {
+    updateCheckInFlight = false;
+  }
+}
+
+async function downloadAvailableUpdate() {
+  if (updateDownloading || updateState.status === 'installing') return getPublicUpdateState();
+  if (!updateState.version) return getPublicUpdateState();
+  if (updateState.status === 'ready') return getPublicUpdateState();
+
+  if (updateState.mode === 'external') {
+    const url = updateState.releaseUrl || `https://github.com/${GH_REPO}/releases/latest`;
+    if (isAllowedReleaseUrl(url)) shell.openExternal(url);
+    return getPublicUpdateState();
+  }
+
+  if (updateState.mode === 'electron-updater') {
+    const autoUpdater = getAutoUpdater();
+    if (!autoUpdater) {
+      return pushUpdateState({ status: 'error', error: 'Auto-updater is not available.' });
+    }
+    wireAutoUpdaterEvents(autoUpdater);
+    updateDownloading = true;
+    pushUpdateState({
+      status: 'downloading',
+      progress: { percent: 0, transferred: 0, total: 0, bytesPerSecond: 0, stage: 'downloading' },
+      error: null,
+    });
+    autoUpdater.downloadUpdate().catch((err) => {
+      // If autoUpdater.on('error') already switched mode to mac-zip/external and started fallback, don't race.
+      if (updateState.mode !== 'electron-updater') return;
+      updateDownloading = false;
+      const msg = (err && (err.message || String(err))) || 'Download failed';
+      if (/sign|signature|unsigned|staging|checksum/i.test(msg) && canUseVerifiedMacZip()) {
+        fallbackMode = true;
+        pushUpdateState({ mode: 'mac-zip', bundleNote: null });
+        downloadAvailableUpdate().catch(() => {});
+        return;
+      }
+      pushUpdateState({ status: 'error', progress: null, error: msg });
+    });
+    return getPublicUpdateState();
+  }
+
+  // Verified macOS `.zip` pipeline (fail closed if bundle, zip, or latest-mac.yml is missing).
+  const bundle = resolveInstallableMacBundle();
+  const zipAsset = pendingReleaseAssets.zip;
+  const ymlAsset = pendingReleaseAssets.yml;
+  if (!bundle.appPath || !zipAsset || !ymlAsset) {
+    return pushUpdateState({
+      status: 'error',
+      mode: 'external',
+      bundleNote: bundle.reason || null,
+      error: bundle.reason || 'Verified macOS update files are unavailable for this release.',
+    });
+  }
+
+  updateDownloading = true;
+  cleanupStagedInstall();
+  const targetVersion = updateState.version;
+  let stagingDir = null;
+
+  try {
+    stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'maccleaner-upd-'));
+    // Always write to a fixed local filename — never join untrusted remote names into paths.
+    const zipPath = path.join(stagingDir, 'update.zip');
+    const extractDir = path.join(stagingDir, 'extracted');
+    fs.mkdirSync(extractDir, { mode: 0o700 });
+
+    pushUpdateState({
+      status: 'downloading',
+      progress: { percent: 0, transferred: 0, total: zipAsset.size, bytesPerSecond: 0, stage: 'downloading' },
+      error: null,
+    });
+
+    const dl = await downloadAssetToFile(zipAsset.url, zipPath, zipAsset.size, (p) => {
+      pushUpdateState({ status: 'downloading', progress: p, error: null });
+    });
+
+    // Step 1: Mandatory SHA-512 verification against latest-mac.yml (fail closed).
+    pushUpdateState({
+      status: 'downloading',
+      progress: { percent: 99, transferred: dl.bytes, total: dl.bytes, bytesPerSecond: 0, stage: 'verifying' },
+    });
+
+    const ymlText = await fetchHttpsText(ymlAsset.url, {
+      maxBytes: 64 * 1024,
+      timeoutMs: 15_000,
+      validateUrl: (u) => isAllowedAssetUrl(u),
+    });
+    const expectedSha = parseLatestMacYmlSha512(ymlText, zipAsset.name);
+    if (!expectedSha) {
+      throw new Error('Could not verify release checksum in latest-mac.yml');
+    }
+    if (dl.sha512 !== expectedSha) {
+      throw new Error('Downloaded update checksum mismatch — please try again');
+    }
+
+    // Step 2: Extract preserving macOS bundle metadata via ditto.
+    pushUpdateState({
+      status: 'downloading',
+      progress: { percent: 99, transferred: dl.bytes, total: dl.bytes, bytesPerSecond: 0, stage: 'extracting' },
+    });
+    await execFileAsync('/usr/bin/ditto', ['-xk', zipPath, extractDir], 120_000);
+
+    // Step 3: Verify extracted MacCleaner.app (strict name, no symlinks, matching bundle ID & version).
+    const stagedApp = path.join(extractDir, 'MacCleaner.app');
+    const contentsDir = path.join(stagedApp, 'Contents');
+    const plistPath = path.join(contentsDir, 'Info.plist');
+    let appSt, contentsSt, plistSt;
+    try {
+      appSt = fs.lstatSync(stagedApp);
+      contentsSt = fs.lstatSync(contentsDir);
+      plistSt = fs.lstatSync(plistPath);
+    } catch {
+      throw new Error('Update archive does not contain a valid MacCleaner.app bundle');
+    }
+    if (appSt.isSymbolicLink() || !appSt.isDirectory() ||
+        contentsSt.isSymbolicLink() || !contentsSt.isDirectory() ||
+        plistSt.isSymbolicLink() || !plistSt.isFile()) {
+      throw new Error('Update archive contains an invalid or symlinked app bundle');
+    }
+
+    const { stdout: plistJson } = await execFileAsync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', plistPath], 10_000);
+    const meta = JSON.parse(plistJson);
+    if (meta.CFBundleIdentifier !== APP_BUNDLE_ID) {
+      throw new Error(`Unexpected bundle identifier: ${meta.CFBundleIdentifier || 'missing'}`);
+    }
+    if (typeof meta.CFBundleShortVersionString !== 'string' || meta.CFBundleShortVersionString.trim() !== targetVersion) {
+      throw new Error(`Downloaded version (${meta.CFBundleShortVersionString || 'missing'}) did not match expected (${targetVersion})`);
+    }
+
+    // Remove the zip now that the verified .app is extracted.
+    try { fs.unlinkSync(zipPath); } catch {}
+
+    stagedInstall = { stagedApp, targetApp: bundle.appPath, stagingDir, version: targetVersion };
+    return pushUpdateState({
+      status: 'ready',
+      version: targetVersion,
+      progress: { percent: 100, transferred: dl.bytes, total: dl.bytes, bytesPerSecond: 0, stage: 'ready' },
+      error: null,
+    });
+  } catch (err) {
+    if (stagingDir) {
+      try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return pushUpdateState({ status: 'error', progress: null, error: msg });
+  } finally {
+    updateDownloading = false;
+  }
+}
+
+async function installDownloadedUpdate() {
+  if (updateState.status !== 'ready') return getPublicUpdateState();
+
+  if (updateState.mode === 'electron-updater') {
+    const autoUpdater = getAutoUpdater();
+    if (!autoUpdater) {
+      return pushUpdateState({ status: 'error', error: 'Auto-updater is not available.' });
+    }
+    pushUpdateState({ status: 'installing', error: null });
+    setImmediate(() => {
+      try {
+        autoUpdater.quitAndInstall(false, true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        pushUpdateState({ status: 'error', error: msg });
+      }
+    });
+    return getPublicUpdateState();
+  }
+
+  if (updateState.mode === 'mac-zip' && stagedInstall) {
+    const { stagedApp, targetApp, stagingDir } = stagedInstall;
+    if (!fs.existsSync(stagedApp)) {
+      cleanupStagedInstall();
+      return pushUpdateState({ status: 'available', progress: null, error: 'Staged update was cleared — please download again.' });
+    }
+
+    // Determine whether swapping targetApp inside its parent dir (usually /Applications) requires admin.
+    let needsAdmin = false;
+    try {
+      fs.accessSync(path.dirname(targetApp), fs.constants.W_OK);
+      fs.accessSync(targetApp, fs.constants.W_OK);
+    } catch {
+      needsAdmin = true;
+    }
+
+    try {
+      const script = buildMacReplaceScript({
+        pid: process.pid,
+        stagedApp,
+        targetApp,
+        stagingDir,
+        needsAdmin,
+      });
+      const scriptPath = path.join(stagingDir, 'apply-update.sh');
+      fs.writeFileSync(scriptPath, script, { mode: 0o700 });
+
+      pushUpdateState({ status: 'installing', error: null });
+      const child = spawn('/bin/sh', [scriptPath], { detached: true, stdio: 'ignore' });
+      child.on('error', (err) => {
+        pushUpdateState({ status: 'error', error: `Could not launch updater: ${err.message}` });
+      });
+      child.unref();
+
+      // Give IPC response a tick to deliver 'installing' state, then quit cleanly.
+      setTimeout(() => {
+        if (updateState.status === 'installing') app.quit();
+      }, 150);
+      return getPublicUpdateState();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return pushUpdateState({ status: 'error', error: `Could not launch updater: ${msg}` });
+    }
+  }
+
+  return getPublicUpdateState();
 }
 
 function setupAutoUpdates() {
-  if (!app.isPackaged) return; // dev runs would just error
-  if (!autoUpdatesEnabled()) return; // user turned auto-fetch off in Preferences
-  if (updateTimer) return; // re-entry after the toggle flips back on
+  if (!app.isPackaged) return; // dev runs don't auto-check on launch (manual Check still works)
+  if (!autoUpdatesEnabled()) return;
+  if (updateTimer) return;
 
-  let autoUpdater = null;
-  try {
-    ({ autoUpdater } = require('electron-updater'));
-  } catch {
-    /* fall through to the GitHub-API channel */
-  }
-
-  if (autoUpdater) {
-    // Signed flow: notify FIRST, download on click, restart-to-update after.
-    autoUpdater.autoDownload = false;
-    autoUpdater.autoInstallOnAppQuit = true;
-    // Toggling auto-updates off→on re-enters here: drop the previous handlers
-    // or every toggle adds another notification per update.
-    for (const ev of ['update-available', 'update-downloaded', 'error']) autoUpdater.removeAllListeners(ev);
-
-    autoUpdater.on('update-available', (info) => {
-      if (!autoUpdatesEnabled()) return;
-      notifyUpdate(`Version ${info.version} is available — download and install.`, () => {
-        if (updateDownloading) return; // one download at a time
-        updateDownloading = true;
-        autoUpdater.downloadUpdate().catch(() => { updateDownloading = false; });
-      });
-    });
-    autoUpdater.on('update-downloaded', (info) => {
-      updateDownloading = false;
-      if (!autoUpdatesEnabled()) return;
-      notifyUpdate(`Version ${info.version} is ready — restart to update.`);
-      if (updateDialogOpen) return; // already asking — never stack dialogs
-      updateDialogOpen = true;
-      dialog
-        .showMessageBox({
-          type: 'info',
-          buttons: ['Restart Now', 'Later'],
-          defaultId: 0,
-          cancelId: 1,
-          message: `MacCleaner ${info.version} is ready to install.`,
-          detail: 'Restart to update — or it installs automatically the next time you quit.',
-        })
-        .then(({ response }) => {
-          if (response === 0) autoUpdater.quitAndInstall();
-        })
-        .catch(() => {})
-        .finally(() => {
-          updateDialogOpen = false; // let the next downloaded update ask again
-        });
-    });
-    autoUpdater.on('error', (err) => {
-      // Unsigned/ad-hoc builds: Squirrel.Mac refuses the update. Switch to the
-      // GitHub-Releases channel instead of dying silently.
-      const msg = (err && (err.message || String(err))) || '';
-      if (/sign|signature|unsigned|staging|checksum/i.test(msg)) {
-        fallbackToGitHub();
-        return;
-      }
-      console.error('[treemap] auto-update error:', msg);
-    });
-    // Transient offline/network rejections must not permanently flip fallbackMode;
-    // signature errors are already routed to fallbackToGitHub() in the 'error' listener.
-    autoUpdater.checkForUpdates().catch((err) => {
-      const msg = (err && (err.message || String(err))) || '';
-      if (/sign|signature|unsigned|staging|checksum/i.test(msg)) fallbackToGitHub();
-    });
-  } else {
-    fallbackToGitHub();
-  }
+  // Give the renderer a few seconds to settle before popping any update modal.
+  if (updateBootTimer) clearTimeout(updateBootTimer);
+  updateBootTimer = setTimeout(() => {
+    updateBootTimer = null;
+    performUpdateCheck({ manual: false }).catch(() => {});
+  }, 4_500);
+  updateBootTimer.unref?.();
 
   updateTimer = setInterval(() => {
-    if (!autoUpdatesEnabled()) return;
-    if (!autoUpdater || fallbackMode) { checkGitHubReleases(); return; }
-    autoUpdater.checkForUpdates().catch((err) => {
-      const msg = (err && (err.message || String(err))) || '';
-      if (/sign|signature|unsigned|staging|checksum/i.test(msg)) fallbackToGitHub();
-    });
-  }, 6 * 3600_000);
+    performUpdateCheck({ manual: false }).catch(() => {});
+  }, UPDATE_CHECK_INTERVAL_MS);
   updateTimer.unref();
-}
-
-let fallbackMode = false;
-/** Unsigned builds: Squirrel.Mac refuses ad-hoc updates, so the update
- *  channel becomes the GitHub Releases page (browser download). */
-function fallbackToGitHub() {
-  if (fallbackMode) return;
-  fallbackMode = true;
-  checkGitHubReleases();
 }
 
 /* ───────────────────────────── App lifecycle ───────────────────────────── */
@@ -801,7 +1451,9 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('before-quit', () => {
     if (trayTimer) clearInterval(trayTimer);
+    if (updateBootTimer) clearTimeout(updateBootTimer);
     if (updateTimer) clearInterval(updateTimer);
+    if (updateState.status !== 'installing') cleanupStagedInstall();
     if (panelWin && !panelWin.isDestroyed()) panelWin.destroy();
     if (tray && !tray.isDestroyed()) tray.destroy();
     // Best-effort: drop any active fan boost so it never outlives the app.

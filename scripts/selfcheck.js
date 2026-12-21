@@ -164,8 +164,12 @@ const appcast = `<?xml version="1.0"?><rss><channel>
 assert.deepStrictEqual(parseAppcastLatest(appcast, '14.5'), { build: '3.1', short: '3.1.0' });
 console.log('selfcheck: sparkle appcast ok');
 
-// Teams2 cache exclusion & .eslintcache file rule.
+// Teams2 & non-com.apple.* Apple system cache exclusions + .eslintcache file rule.
 assert.ok(cacheExcluded('com.microsoft.teams2'));
+assert.ok(cacheExcluded('GeoServices'));
+assert.ok(cacheExcluded('GameKit'));
+assert.ok(cacheExcluded('PassKit'));
+assert.ok(cacheExcluded('SiriTTS'));
 const eslintTree = dir(home, [
   dir(path.join(home, 'proj'), [file(path.join(home, 'proj', '.eslintcache'), 5000)]),
 ]);
@@ -244,9 +248,71 @@ assert.ok(isStagedUpdateEntry('macOSUpdate.pkg', false));
 // AppleScript string escaping preserves CR/LF/quotes/backslashes.
 assert.strictEqual(appleScriptString('a\\b"c\rd\ne'), 'a\\\\b\\"c\\rd\\ne');
 assert.strictEqual(parseAdminExitMarker('noise\n__MACCLEANER_RM_RC=0\n__MACCLEANER_TM_RC=2\n', '__MACCLEANER_RM_RC'), 0);
-assert.strictEqual(parseAdminExitMarker('noise\n__MACCLEANER_RM_RC=0\n__MACCLEANER_TM_RC=2\n', '__MACCLEANER_TM_RC'), 2);
+assert.strictEqual(parseAdminExitMarker('noise\r__MACCLEANER_RM_RC=0\r__MACCLEANER_TM_RC=2\r', '__MACCLEANER_TM_RC'), 2);
 assert.strictEqual(parseAdminExitMarker('no marker', '__MACCLEANER_RM_RC'), null);
 console.log('selfcheck: systemJunk ok');
+
+// Self-update utilities: semver, asset URL allowlisting, SHA-512 parsing, highlights & macOS bundle guard.
+const {
+  semverNewer,
+  isAllowedReleaseUrl,
+  isAllowedApiUrl,
+  isAllowedAssetUrl,
+  pickMacZipAsset,
+  pickLatestMacYmlAsset,
+  parseLatestMacYmlSha512,
+  extractReleaseHighlights,
+  detectMacAppBundle,
+  buildMacReplaceScript,
+} = require('../dist/utils/updateUtils');
+assert.ok(semverNewer('v2.4.7', '2.4.6'));
+assert.ok(semverNewer('2.5.0', '2.4.9'));
+assert.ok(!semverNewer('2.4.6', '2.4.6'));
+assert.ok(!semverNewer('2.4.5', '2.4.6'));
+assert.ok(semverNewer('2.4.7', '2.4.7-beta.1'), 'stable beats prerelease');
+assert.ok(isAllowedReleaseUrl('https://github.com/helloworldxdwastaken/MacCleaner/releases/tag/v2.4.7'));
+assert.ok(!isAllowedReleaseUrl('http://github.com/helloworldxdwastaken/MacCleaner/releases/tag/v2.4.7'));
+assert.ok(!isAllowedReleaseUrl('https://github.com:8443/helloworldxdwastaken/MacCleaner/releases/tag/v2.4.7'));
+assert.ok(!isAllowedReleaseUrl('https://user@github.com/helloworldxdwastaken/MacCleaner/releases/tag/v2.4.7'));
+assert.ok(!isAllowedReleaseUrl('https://evil.com/helloworldxdwastaken/MacCleaner/releases/tag/v2.4.7'));
+assert.ok(isAllowedApiUrl('https://api.github.com/repos/helloworldxdwastaken/MacCleaner/releases/latest'));
+assert.ok(!isAllowedApiUrl('https://api.github.com/repos/other/repo/releases/latest'));
+assert.ok(isAllowedAssetUrl('https://github.com/helloworldxdwastaken/MacCleaner/releases/download/v2.4.7/MacCleaner-2.4.7-arm64-mac.zip'));
+assert.ok(isAllowedAssetUrl('https://objects.githubusercontent.com/github-production-release-asset-123/file.zip'));
+assert.ok(!isAllowedAssetUrl('https://objects.githubusercontent.com:444/file.zip'));
+assert.ok(!isAllowedAssetUrl('https://evil.example/MacCleaner-2.4.7-arm64-mac.zip'));
+const fakeAssets = [
+  { name: '../evil-arm64-mac.zip', browser_download_url: 'https://github.com/helloworldxdwastaken/MacCleaner/releases/download/v2.4.7/evil.zip', size: 100 },
+  { name: 'MacCleaner-2.4.7-arm64.dmg', browser_download_url: 'https://github.com/helloworldxdwastaken/MacCleaner/releases/download/v2.4.7/MacCleaner-2.4.7-arm64.dmg', size: 100 },
+  { name: 'MacCleaner-2.4.7-arm64-mac.zip.blockmap', browser_download_url: 'https://github.com/helloworldxdwastaken/MacCleaner/releases/download/v2.4.7/MacCleaner-2.4.7-arm64-mac.zip.blockmap', size: 50 },
+  { name: 'MacCleaner-2.4.7-arm64-mac.zip', browser_download_url: 'https://github.com/helloworldxdwastaken/MacCleaner/releases/download/v2.4.7/MacCleaner-2.4.7-arm64-mac.zip', size: 95000000 },
+  { name: 'latest-mac.yml', browser_download_url: 'https://github.com/helloworldxdwastaken/MacCleaner/releases/download/v2.4.7/latest-mac.yml', size: 400 },
+];
+assert.strictEqual(pickMacZipAsset(fakeAssets, 'arm64').name, 'MacCleaner-2.4.7-arm64-mac.zip');
+assert.strictEqual(pickMacZipAsset(fakeAssets, 'x64'), null);
+assert.strictEqual(pickLatestMacYmlAsset(fakeAssets).name, 'latest-mac.yml');
+const sampleSha = 'A'.repeat(86) + '==';
+const sampleYml = `version: 2.4.7\nfiles:\n  - url: MacCleaner-2.4.7-arm64-mac.zip\n    sha512: ${sampleSha}\n    size: 95000000\npath: MacCleaner-2.4.7-arm64-mac.zip\nsha512: ${sampleSha}\n`;
+assert.strictEqual(parseLatestMacYmlSha512(sampleYml, 'MacCleaner-2.4.7-arm64-mac.zip'), sampleSha);
+assert.strictEqual(parseLatestMacYmlSha512(sampleYml, 'other.zip'), null);
+const notes = extractReleaseHighlights('### macOS install note\n```bash\nxattr -dr com.apple.quarantine /Applications/MacCleaner.app\n```\n---\n### What\'s new\n- **In-app update popup** with <script>alert(1)</script> desktop preview\n- Faster Smart Scan');
+assert.deepStrictEqual(notes, ['In-app update popup with alert(1) desktop preview', 'Faster Smart Scan']);
+assert.strictEqual(detectMacAppBundle('/Applications/MacCleaner.app/Contents/MacOS/MacCleaner').appPath, '/Applications/MacCleaner.app');
+assert.strictEqual(detectMacAppBundle('/Volumes/MacCleaner 2.4.6/MacCleaner.app/Contents/MacOS/MacCleaner').appPath, null);
+assert.strictEqual(detectMacAppBundle('/private/var/folders/xx/AppTranslocation/123/d/MacCleaner.app/Contents/MacOS/MacCleaner').appPath, null);
+const swapScript = buildMacReplaceScript({
+  pid: 4242,
+  stagedApp: '/tmp/upd/extracted/MacCleaner.app',
+  targetApp: '/Applications/MacCleaner.app',
+  stagingDir: '/tmp/upd',
+  needsAdmin: false,
+});
+assert.ok(swapScript.includes('xattr -dr com.apple.quarantine') && swapScript.includes('/usr/bin/open -n'));
+assert.throws(() => buildMacReplaceScript({ pid: -1, stagedApp: '/tmp/a.app', targetApp: '/Applications/a.app', stagingDir: '/tmp/u', needsAdmin: false }));
+assert.throws(() => buildMacReplaceScript({ pid: 10, stagedApp: '/tmp/other/a.app', targetApp: '/Applications/a.app', stagingDir: '/tmp/u', needsAdmin: false }));
+assert.throws(() => buildMacReplaceScript({ pid: 10, stagedApp: '/a.app', targetApp: '/Applications/a.app', stagingDir: '/', needsAdmin: false }));
+console.log('selfcheck: updateUtils ok');
+
 
 
 

@@ -92,13 +92,31 @@ final class FanController {
         return 0
     }
 
+    /// Resolve the per-fan mode key on this Mac (`F0Md` on M1–M4/T2, lowercase
+    /// `F0md` on M5 / newer macOS firmware, or nil on legacy Intel using `FS! `).
+    private func modeKey(for fan: Int) -> String? {
+        let upper = "F\(fan)Md"
+        if smc.exists(upper) { return upper }
+        let lower = "F\(fan)md"
+        if smc.exists(lower) { return lower }
+        return nil
+    }
+
     func readFan(_ i: Int) -> FanInfo {
         let ac = smc.readDouble("F\(i)Ac") ?? 0
         let mn = smc.readDouble("F\(i)Mn") ?? 0
         let mx = smc.readDouble("F\(i)Mx") ?? 0
         let tg = smc.readDouble("F\(i)Tg") ?? 0
-        let modeRaw = Int(smc.readDouble("F\(i)Md") ?? 0)
-        let mode = FanMode(rawValue: modeRaw) ?? .auto
+        let mode: FanMode
+        if let mk = modeKey(for: i) {
+            let modeRaw = Int(smc.readDouble(mk) ?? 0)
+            mode = FanMode(rawValue: modeRaw) ?? .auto
+        } else if let fsMask = smc.readDouble("FS! "), fsMask.isFinite {
+            let bit = UInt16(1 << i)
+            mode = (UInt16(max(0, min(65535, fsMask))) & bit) != 0 ? .forced : .auto
+        } else {
+            mode = .auto
+        }
         return FanInfo(
             id: i,
             label: "Fan \(i + 1)",
@@ -160,44 +178,85 @@ final class FanController {
         return min(rpm, mx)
     }
 
-    /// Put a fan into manual mode and command a target RPM. Defensive M3+
-    /// unlock (Ftst) is attempted only if the write is initially rejected.
+    /// Put a fan into manual mode and command a target RPM.
+    /// Handles:
+    ///   - Apple Silicon / T2 per-fan mode keys (`F{i}Md` and lowercase `F{i}md`)
+    ///   - M3/M4 thermal-manager unlock (`Ftst = 1` with retry polling while
+    ///     thermalmonitord yields control)
+    ///   - Legacy Intel forced bitmask (`FS! `)
     func setBoost(fan i: Int, rpm: Double) throws {
         guard let target = clampBoost(fan: i, rpm: rpm) else {
             throw FanError.outOfRange
         }
-        do {
-            try smc.writeUInt8("F\(i)Md", UInt8(FanMode.forced.rawValue))
-            try smc.writeRPM("F\(i)Tg", target)
-        } catch {
-            // Defensive unlock for M3+ firmware (harmless on M1); retry once.
-            _ = try? smc.writeUInt8("Ftst", 1)
-            Thread.sleep(forTimeInterval: 0.5)
+
+        if let mk = modeKey(for: i) {
             do {
-                try smc.writeUInt8("F\(i)Md", UInt8(FanMode.forced.rawValue))
+                try smc.writeUInt8(mk, UInt8(FanMode.forced.rawValue))
                 try smc.writeRPM("F\(i)Tg", target)
-            } catch {
+                return
+            } catch let initialErr {
+                // On M3/M4 Macs, thermalmonitord holds fans in mode 3 until Ftst=1
+                // signals it to yield (typically 1–5s). Only attempt Ftst when present.
+                guard smc.exists("Ftst") else {
+                    restoreAuto(fan: i)
+                    throw initialErr
+                }
+                _ = try? smc.writeUInt8("Ftst", 1)
+                var lastErr: Error = initialErr
+                for _ in 0..<25 {
+                    Thread.sleep(forTimeInterval: 0.2)
+                    do {
+                        try smc.writeUInt8(mk, UInt8(FanMode.forced.rawValue))
+                        try smc.writeRPM("F\(i)Tg", target)
+                        return
+                    } catch {
+                        lastErr = error
+                    }
+                }
                 // A half-applied boost (mode forced, stale target — possibly
                 // 0 rpm) must never be left behind: hand the fan back first.
                 restoreAuto(fan: i)
                 if !anyManual() && smc.exists("Ftst") {
                     _ = try? smc.writeUInt8("Ftst", 0)
                 }
+                throw lastErr
+            }
+        }
+
+        // Legacy Intel fallback: global forced-fan bitmask `FS! `.
+        if smc.exists("FS! ") {
+            let cur = UInt16(max(0, min(65535, smc.readDouble("FS! ") ?? 0)))
+            let next = cur | UInt16(1 << i)
+            do {
+                try smc.writeUInt16("FS! ", next)
+                try smc.writeRPM("F\(i)Tg", target)
+                return
+            } catch {
+                restoreAuto(fan: i)
                 throw error
             }
         }
+
+        throw FanError.unsupportedModeKey(i)
     }
 
-    /// Restore automatic control for one fan: mode=0 and clear its forced bit.
+    /// Restore automatic control for one fan: mode=0 or clear its forced bit.
     func restoreAuto(fan i: Int) {
-        _ = try? smc.writeUInt8("F\(i)Md", UInt8(FanMode.auto.rawValue))
+        if let mk = modeKey(for: i) {
+            _ = try? smc.writeUInt8(mk, UInt8(FanMode.auto.rawValue))
+        } else if smc.exists("FS! ") {
+            let cur = UInt16(max(0, min(65535, smc.readDouble("FS! ") ?? 0)))
+            _ = try? smc.writeUInt16("FS! ", cur & ~UInt16(1 << i))
+        }
     }
 
     /// Restore automatic control for all fans and clear the global force mask.
     func restoreAllAuto() {
         let n = fanCount()
         for i in 0..<n {
-            _ = try? smc.writeUInt8("F\(i)Md", UInt8(FanMode.auto.rawValue))
+            if let mk = modeKey(for: i) {
+                _ = try? smc.writeUInt8(mk, UInt8(FanMode.auto.rawValue))
+            }
         }
         // Drop the M3+ test-mode unlock so the system's own fan control resumes.
         if smc.exists("Ftst") {
@@ -220,11 +279,13 @@ final class FanController {
 enum FanError: Error, CustomStringConvertible {
     case outOfRange
     case noFans
+    case unsupportedModeKey(Int)
 
     var description: String {
         switch self {
         case .outOfRange: return "requested rpm out of [min,max] range"
         case .noFans: return "no fans detected"
+        case .unsupportedModeKey(let i): return "fan \(i + 1) mode key (F\(i)Md/F\(i)md/FS!) not supported on this Mac"
         }
     }
 }

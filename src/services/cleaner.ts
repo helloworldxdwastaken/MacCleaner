@@ -41,11 +41,6 @@ function run(cmd: string, args: string[], timeoutMs = 15000): Promise<void> {
   });
 }
 
-/** Escape a string for embedding inside an AppleScript double-quoted literal. */
-function appleScriptString(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-}
-
 /**
  * Logical size of a path in bytes: the file's own size, or (for a directory)
  * the recursive sum of its contents. Symlinks are counted as their own link
@@ -74,14 +69,77 @@ async function measureSize(p: string): Promise<number> {
   return total;
 }
 
+/**
+ * JXA script using Foundation's native NSFileManager.trashItemAtURL:
+ * moves every path in MACCLEANER_TRASH_PATHS (JSON array) to the real macOS
+ * Trash (~/.Trash with Finder "Put Back" support) WITHOUT invoking Finder's
+ * interactive UI — eliminating blocking "you don't have permission" alerts
+ * and repeated Touch ID prompts on read-only cache files.
+ */
+const MAC_JXA_TRASH_SCRIPT = [
+  "ObjC.import('Foundation');",
+  'const fm = $.NSFileManager.defaultManager;',
+  "const raw = ObjC.unwrap($.NSProcessInfo.processInfo.environment.objectForKey('MACCLEANER_TRASH_PATHS'));",
+  'const paths = JSON.parse(raw || "[]");',
+  'const out = [];',
+  'for (let i = 0; i < paths.length; i++) {',
+  '  const p = paths[i];',
+  '  try {',
+  '    const url = $.NSURL.fileURLWithPath(p);',
+  '    const err = Ref();',
+  '    const ok = fm.trashItemAtURLResultingItemURLError(url, null, err);',
+  '    if (ok) {',
+  '      out.push({ path: p, ok: true });',
+  '    } else {',
+  '      let reason = "Could not move to Trash";',
+  '      try {',
+  '        if (err[0] && err[0].localizedDescription) reason = String(ObjC.unwrap(err[0].localizedDescription));',
+  '      } catch (e) {}',
+  '      out.push({ path: p, ok: false, reason });',
+  '    }',
+  '  } catch (e) {',
+  '    out.push({ path: p, ok: false, reason: String(e) });',
+  '  }',
+  '}',
+  'JSON.stringify(out);',
+].join('\n');
+
+function runMacJxaTrash(batch: string[], timeoutMs = 60000): Promise<Array<{ path: string; ok: boolean; reason?: string }>> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      '/usr/bin/osascript',
+      ['-l', 'JavaScript', '-e', MAC_JXA_TRASH_SCRIPT],
+      {
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 8 * 1024 * 1024,
+        env: { ...process.env, MACCLEANER_TRASH_PATHS: JSON.stringify(batch) },
+      },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error((stderr || err.message || 'osascript failed').trim()));
+          return;
+        }
+        try {
+          const parsed = JSON.parse(String(stdout || '').trim());
+          if (!Array.isArray(parsed)) throw new Error('Unexpected JXA trash output');
+          resolve(parsed as Array<{ path: string; ok: boolean; reason?: string }>);
+        } catch (parseErr) {
+          reject(new Error(parseErr instanceof Error ? parseErr.message : 'Invalid JXA trash output'));
+        }
+      }
+    );
+  });
+}
+
 async function trashOne(p: string): Promise<void> {
   // Confirm the path still exists (and learn file-vs-dir for Windows).
   const stat = await fsp.lstat(p); // throws ENOENT -> caught by caller
 
   switch (process.platform) {
     case 'darwin': {
-      const script = `tell application "Finder" to delete POSIX file "${appleScriptString(p)}"`;
-      await run('osascript', ['-e', script]);
+      const [res] = await runMacJxaTrash([p], 20000);
+      if (!res || !res.ok) throw new Error((res && res.reason) || 'Could not move to Trash');
       return;
     }
     case 'win32': {
@@ -118,10 +176,6 @@ async function trashOne(p: string): Promise<void> {
 /** Move every path to the system trash; per-path failures don't abort the batch. */
 export async function moveToTrash(paths: string[]): Promise<CleanResult> {
   const uniquePaths = dedupeOverlappingPaths(paths);
-  // macOS: batch into a single Finder `delete {…}` per chunk so clearing a
-  // cache folder with hundreds of subfolders doesn't fire hundreds of slow
-  // osascript round-trips (which makes the UI look frozen). Falls back to
-  // per-path on a batch failure so one bad item never sinks the whole batch.
   if (process.platform === 'darwin') return moveToTrashDarwin(uniquePaths);
 
   const deleted: string[] = [];
@@ -144,15 +198,17 @@ export async function moveToTrash(paths: string[]): Promise<CleanResult> {
   return { deleted, failed, freedBytes, totalFreedBytes };
 }
 
-/** macOS batched trash. Verifies existence first, then deletes in chunks. */
+/**
+ * macOS batched trash via NSFileManager.trashItemAtURL (JXA).
+ * Verifies existence and measures sizes up front, then trashes up to 200 paths
+ * per JXA call without touching Finder — no blocking dialogs or per-file
+ * Touch ID prompts, and one protected item never aborts the rest of the batch.
+ */
 async function moveToTrashDarwin(paths: string[]): Promise<CleanResult> {
   const deleted: string[] = [];
   const failed: { path: string; reason: string }[] = [];
   const freedBytes: Record<string, number> = {};
 
-  // Confirm existence up front so a vanished path is reported, not silently
-  // lost, and measure each present path's size BEFORE trashing (once trashed,
-  // the source path is gone and can't be re-measured).
   const present: string[] = [];
   const sizeOf = new Map<string, number>();
   for (const p of paths) {
@@ -165,37 +221,37 @@ async function moveToTrashDarwin(paths: string[]): Promise<CleanResult> {
     }
   }
 
-  const CHUNK = 50; // keep the AppleScript command a sane length
+  const CHUNK = 200;
   for (let i = 0; i < present.length; i += CHUNK) {
     const batch = present.slice(i, i + CHUNK);
-    const list = batch.map((p) => `POSIX file "${appleScriptString(p)}"`).join(', ');
     try {
-      await run('osascript', ['-e', `tell application "Finder" to delete {${list}}`]);
+      const results = await runMacJxaTrash(batch);
+      const byPath = new Map(results.map((r) => [r.path, r]));
       for (const p of batch) {
-        deleted.push(p);
-        freedBytes[p] = sizeOf.get(p) ?? 0;
-      }
-    } catch {
-      // A batch failed (e.g. one protected item). Retry the batch per-path so
-      // we still trash the good ones and learn exactly which failed.
-      for (const p of batch) {
-        try {
-          await trashOne(p);
+        const r = byPath.get(p);
+        if (r && r.ok) {
           deleted.push(p);
           freedBytes[p] = sizeOf.get(p) ?? 0;
-        } catch (err) {
-          // The failed batch may have moved some items before erroring: a
-          // path the pre-pass verified present that now reads ENOENT has left
-          // the source — and since this layer only ever trashes, it is in the
-          // Trash. Credit it as deleted (with its pre-measured size) instead
-          // of reporting a failure for something the batch already removed.
-          if ((err as NodeJS.ErrnoException).code === 'ENOENT' && sizeOf.has(p)) {
+        } else {
+          // Verify whether the item actually left its source before counting as failed.
+          let gone = false;
+          try {
+            await fsp.lstat(p);
+          } catch (statErr) {
+            if ((statErr as NodeJS.ErrnoException).code === 'ENOENT') gone = true;
+          }
+          if (gone) {
             deleted.push(p);
             freedBytes[p] = sizeOf.get(p) ?? 0;
           } else {
-            failed.push({ path: p, reason: err instanceof Error ? err.message : String(err) });
+            failed.push({ path: p, reason: (r && r.reason) || 'Could not move to Trash' });
           }
         }
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      for (const p of batch) {
+        failed.push({ path: p, reason });
       }
     }
   }

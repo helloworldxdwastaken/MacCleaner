@@ -173,14 +173,23 @@ enum SMCError: Error, CustomStringConvertible {
     case open(kern_return_t)
     case notFound
     case call(kern_return_t)
-    case smcResult(UInt8)
+    case smcResult(String, UInt8)
 
     var description: String {
         switch self {
         case .open(let r): return "IOServiceOpen failed: 0x\(String(r, radix: 16))"
         case .notFound: return "AppleSMC service not found"
         case .call(let r): return "IOConnectCallStructMethod failed: 0x\(String(r, radix: 16))"
-        case .smcResult(let r): return "SMC returned result 0x\(String(r, radix: 16))"
+        case .smcResult(let key, let r):
+            let reason: String
+            switch r {
+            case 0x82: reason = "rejected by thermal manager"
+            case 0x83: reason = "bad parameter"
+            case 0x84: reason = "key not found"
+            case 0x85: reason = "not writable"
+            default: reason = "error"
+            }
+            return "SMC key \(key) returned 0x\(String(r, radix: 16)) (\(reason))"
         }
     }
 }
@@ -225,7 +234,7 @@ final class SMC {
         input.key = code
         input.data8 = SMCOp.getKeyInfo.rawValue
         let out = try callStruct(&input)
-        if out.result != 0 { throw SMCError.smcResult(out.result) }
+        if out.result != 0 { throw SMCError.smcResult(key, out.result) }
         keyInfoCache[code] = out.keyInfo
         return out.keyInfo
     }
@@ -273,7 +282,7 @@ final class SMC {
             for (i, b) in bytes.enumerated() where i < 32 { raw[i] = b }
         }
         let out = try callStruct(&input)
-        if out.result != 0 { throw SMCError.smcResult(out.result) }
+        if out.result != 0 { throw SMCError.smcResult(key, out.result) }
     }
 
     /// Write a UInt8 to a key.

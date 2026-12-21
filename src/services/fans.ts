@@ -538,15 +538,16 @@ async function applyDesired(): Promise<BoostResult> {
       fan.mode !== 'manual' && fan.targetRpm > 0 ? Math.round(fan.targetRpm) : 0;
     const rpm = Math.max(requested, floorRpm);
     try {
-      const reply = await session.send({ op: 'boost', fan: fan.id, rpm });
+      // Allow up to 8s so M3/M4 Ftst thermal-manager unlock polling (~5s) finishes before socket timeout.
+      const reply = await session.send({ op: 'boost', fan: fan.id, rpm }, 8000);
       // Echo the daemon's actually-applied value when it reports one (it may
       // have clamped further than we did).
       applied.push({
         fan: fan.id,
         rpm: typeof reply.appliedRpm === 'number' ? reply.appliedRpm : rpm,
         ok: reply.ok,
-        // Helpers installed before 2.3 refuse mode-3 fans — say what to do.
-        error: /thermal management/i.test(reply.error || '')
+        // Helpers installed before 2.4.7 refuse mode-3 fans or only probe F0Md (0x84).
+        error: /thermal management|SMC returned result 0x84/i.test(reply.error || '')
           ? 'The installed fan helper is outdated — in Fans, uninstall the helper and install it again.'
           : reply.error,
       });

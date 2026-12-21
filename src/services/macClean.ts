@@ -73,6 +73,10 @@ export const CACHE_EXCLUDE = new Set<string>([
   'com.apple.accountsd',
   'com.apple.AppleAccount',
   'FamilyCircle',
+  'GeoServices', // Apple Maps / CoreLocation system daemon cache (TCC-protected)
+  'GameKit', // Apple Game Center system daemon cache
+  'PassKit', // Apple Wallet / PassKit system daemon cache
+  'SiriTTS', // Apple Siri voice synthesis cache
   'com.adobe', // Adobe license/activation caches (prefix)
   // Downloaded browser/tool binaries — "regenerable" only by a manual
   // reinstall (npx playwright install …); trashing them breaks test runs.
@@ -425,6 +429,8 @@ export async function buildCachePlan(): Promise<CachePlan> {
   }
   const runningIds: RunningId[] = [...running].map((id) => ({ id, segs: id.split('.') }));
 
+  const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+
   for (const child of children) {
     const name = child.name;
     if (name.startsWith('.')) continue;
@@ -436,6 +442,14 @@ export async function buildCachePlan(): Promise<CachePlan> {
     }
 
     if (child.isDirectory() && !child.isSymbolicLink()) {
+      if (myUid !== null) {
+        try {
+          const dirStat = await fsp.lstat(full);
+          if (dirStat.uid !== myUid) continue;
+        } catch {
+          continue;
+        }
+      }
       // One readdir serves both the running-app guard (child-dir basenames)
       // and the trash targets (every child, files included).
       let kids: import('fs').Dirent[];
@@ -454,13 +468,34 @@ export async function buildCachePlan(): Promise<CachePlan> {
         plan.skippedRunning.push(name);
         continue;
       }
-      // Clear this cache dir's CONTENTS, keeping the dir itself.
-      if (kids.length > 0) plan.entries.push({ dir: full, name, contents: kids.map((k) => path.join(full, k.name)) });
+      // Clear this cache dir's user-owned CONTENTS, keeping the dir itself.
+      const contents: string[] = [];
+      for (const k of kids) {
+        const kp = path.join(full, k.name);
+        if (myUid !== null) {
+          try {
+            const st = await fsp.lstat(kp);
+            if (st.uid !== myUid) continue; // root/other-owned — skip to avoid permission errors
+          } catch {
+            continue;
+          }
+        }
+        contents.push(kp);
+      }
+      if (contents.length > 0) plan.entries.push({ dir: full, name, contents });
     } else {
       // Loose file (or symlink) directly under Caches — clear the file itself.
       if (matchesRunningBundle(name, runningIds) || matchesRunningAppName(name, appRuns)) {
         plan.skippedRunning.push(name);
         continue;
+      }
+      if (myUid !== null) {
+        try {
+          const st = await fsp.lstat(full);
+          if (st.uid !== myUid) continue;
+        } catch {
+          continue;
+        }
       }
       plan.entries.push({ dir: root, name, contents: [full] });
     }

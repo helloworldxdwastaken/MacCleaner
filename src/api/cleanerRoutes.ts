@@ -6,6 +6,13 @@ import path from 'path';
 import { allScans, startScan } from '../services/diskScanner';
 import { emptyTrash, canAccessTrash, openFullDiskAccessSettings } from '../services/cleaner';
 import { CACHE_EXCLUDE, buildCachePlan, CachePlanEntry } from '../services/macClean';
+import {
+  PERMANENT_SYSTEM_JUNK_IDS,
+  listSystemJunk,
+  parseSystemJunkIds,
+  cleanSystemJunk,
+} from '../services/systemJunk';
+import { recordActivity } from '../services/activity';
 import { AppError } from '../middleware/errorHandler';
 import { FileNode, ScanResult } from '../models/types';
 
@@ -277,3 +284,48 @@ cleanerRouter.post('/cleaner/empty-trash', async (req: Request, res: Response) =
   emptyTrashConfirmTokens.set(confirmToken, now);
   res.json({ confirmToken });
 });
+
+/**
+ * GET /api/cleaner/system-junk → { items }
+ * Scans downloaded macOS installers, /Library/Updates, Time Machine local
+ * APFS snapshots, user logs, and Xcode/Simulator caches (read-only, no sudo).
+ */
+cleanerRouter.get('/cleaner/system-junk', async (_req: Request, res: Response) => {
+  requireMac();
+  res.json({ items: await listSystemJunk() });
+});
+
+/**
+ * POST /api/cleaner/system-junk/clean { ids, confirmPermanent? }
+ * Moves Trash-safe categories to OS Trash and runs permanent/admin categories
+ * (/Library/Updates, Time Machine snapshot thinning) in one combined admin prompt.
+ */
+cleanerRouter.post('/cleaner/system-junk/clean', async (req: Request, res: Response) => {
+  requireMac();
+  const body = (req.body ?? {}) as { ids?: unknown; confirmPermanent?: unknown };
+  const ids = parseSystemJunkIds(body.ids);
+  const hasPermanent = ids.some((id) => PERMANENT_SYSTEM_JUNK_IDS.has(id));
+  if (hasPermanent && body.confirmPermanent !== true) {
+    throw new AppError(
+      409,
+      'PERMANENT_CONFIRM_REQUIRED',
+      'Permanent system cleanup (/Library/Updates or Time Machine snapshots) requires explicit confirmation.'
+    );
+  }
+  const outcome = await cleanSystemJunk(ids);
+  const removedCount = outcome.results.reduce((s, r) => s + r.removedCount, 0);
+  if (outcome.totalFreedBytes > 0 || removedCount > 0) {
+    const label = outcome.results
+      .filter((r) => r.freedBytes > 0 || r.removedCount > 0)
+      .map((r) => r.id)
+      .join(', ');
+    await recordActivity({
+      kind: 'system-junk',
+      label: label || 'system-junk',
+      bytes: outcome.totalFreedBytes,
+      items: removedCount,
+    }).catch(() => {});
+  }
+  res.json(outcome);
+});
+

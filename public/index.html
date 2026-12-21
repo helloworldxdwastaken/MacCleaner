@@ -564,7 +564,7 @@ main { padding: 16px 28px 48px; max-width: 1680px; margin: 0 0 0 242px; position
 .fc-text b { font-size: 14px; font-weight: 600; }
 .fc-size { font-variant-numeric: tabular-nums; font-weight: 600; font-size: 13.5px; color: var(--text-2); }
 .fc-hero { display: flex; flex-direction: column; align-items: center; justify-content: center;
-  text-align: center; min-height: 66vh; gap: 2px; padding: 12px 0; }
+  text-align: center; min-height: 44vh; gap: 2px; padding: 12px 0; }
 .fc-panel { width: 100%; display: flex; flex-direction: column; align-items: center; }
 .fc-off { display: none !important; }
 .fc-title { font-size: 30px; font-weight: 700; letter-spacing: -0.6px; margin: 12px 0 4px; }
@@ -621,6 +621,24 @@ main { padding: 16px 28px 48px; max-width: 1680px; margin: 0 0 0 242px; position
 .fc-list-actions button:hover { text-decoration: underline; }
 .fc-list-actions .sep { color: var(--text-3); font-size: 12px; }
 .fc-list-note { margin: 8px 4px 0; text-align: center; }
+.sysjunk-wrap { max-width: 760px; margin: 18px auto 32px; }
+.sysjunk-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.sysjunk-head h2 { margin: 0; }
+.sysjunk-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sysjunk-row { align-items: flex-start; gap: 12px; }
+.sysjunk-row input[type="checkbox"] { width: 16px; height: 16px; margin-top: 3px; flex: none; accent-color: var(--accent); cursor: pointer; }
+.sysjunk-row.sysjunk-perm input[type="checkbox"] { accent-color: var(--danger); }
+.sysjunk-row input[type="checkbox"]:disabled { cursor: default; opacity: 0.4; }
+.sysjunk-row.sysjunk-empty { opacity: 0.55; }
+.sysjunk-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sysjunk-badge-trash { flex: none; font-size: 10px; font-weight: 600; letter-spacing: .03em;
+  color: var(--text-2); background: var(--surface-2, rgba(128,128,128,.12));
+  border: 1px solid var(--hairline); border-radius: 999px; padding: 1px 7px; }
+.sysjunk-loc { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--text-3); word-break: break-all; }
+.sysjunk-blocked { color: var(--warn); font-size: 11.5px; font-weight: 500; margin-top: 2px; }
+.sysjunk-size { flex: none; text-align: right; font-variant-numeric: tabular-nums; min-width: 84px; }
+.sysjunk-size strong { display: block; font-size: 13px; font-weight: 600; color: var(--text-1); }
+.sysjunk-size small { display: block; font-size: 11px; color: var(--text-3); }
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 .modal { width: 660px; max-width: 92vw; max-height: 84vh; display: flex; flex-direction: column;
   animation: sheetIn var(--dur-3) var(--ease); background: var(--glass-strong);
@@ -1490,6 +1508,19 @@ input[type="text"]:focus-visible, input[type="number"]:focus-visible, select:foc
       <button class="fc-cta" id="fcCleanBtn" disabled><span class="fc-cta-main">Clean</span><span class="fc-cta-sub" id="fcCtaSize"></span></button>
     </div>
     <div class="fc-list" id="fcList" hidden></div>
+    <div class="page-wrap sysjunk-wrap">
+      <div class="card glass" id="sysJunkCard">
+        <div class="sysjunk-head">
+          <h2><span data-icon="trash"></span><span>macOS updates &amp; system data</span></h2>
+          <div class="sysjunk-acts">
+            <button class="btn" id="sysJunkRefreshBtn"><span data-icon="refresh"></span>Rescan</button>
+            <button class="btn btn-primary" id="sysJunkCleanBtn" disabled><span data-icon="trash"></span>Clean selected</button>
+          </div>
+        </div>
+        <div class="muted" style="margin:6px 0 12px;line-height:1.45;">Reclaim space from downloaded macOS installers, staged update payloads, Time Machine local APFS snapshots, user logs, and Xcode caches. SIP-protected OTA payloads in <code>/System/Library/AssetsV2</code> cannot be removed directly — pause automatic updates in Performance to stop new ones downloading.</div>
+        <div id="sysJunkBody"><div class="muted" data-i18n="loading">Loading…</div></div>
+      </div>
+    </div>
   </section>
 
   <!-- ═══════════ Uninstaller (Applications) ═══════════ -->
@@ -2330,6 +2361,7 @@ const state = {
   fastclean: { loaded: false, cacheScanId: null, trashScanId: null, cachePaths: [], cacheSize: 0, binSize: 0, binLoaded: false, exclude: [], cleaning: false,
     phase: 'scan', hasPlan: false, planEntries: [], entrySizes: {}, selected: new Set(), binSelected: false,
     confirming: false, loadId: 0, planLoadedAt: 0 },
+  sysJunk: { items: [], selected: new Set(), loading: false, confirming: false, cleaning: false, loadId: 0, loadedAt: 0, macSupported: true },
   apps: { loaded: false, items: [], selected: null, leftovers: null, sel: new Set() },
   updater: {},
   fans: { status: null, helperState: null, poll: 0, pollMs: 0, boostPct: 0,
@@ -2426,7 +2458,7 @@ function switchView(name) {
   updateSelectionBar();
   if (name === 'treemap') syncDiskMap();
   if (name === 'duplicates') renderDuplicatesGate();
-  if (name === 'fastclean') loadFastClean();
+  if (name === 'fastclean') { loadFastClean(); loadSystemJunk(); }
   if (name === 'apps') loadApps();
   if (name === 'updater') loadUpdater();
   if (name === 'maintenance') loadMaintenance();
@@ -4061,21 +4093,12 @@ function resetUpdBtn(btn) {
 }
 
 /* Confirm dialog for casks whose version match is uncertain. Reuses the generic
-   #permModal promise flow, temporarily swapping its title/button copy. */
+   #permModal promise flow with custom title/button options. */
 async function confirmUncertainCask(name, reason, onProceed, message, okLabel) {
-  const title = $('permTitle'), ok = $('permOk');
-  title.innerHTML = icon('alert', 16) + escapeHtml(t('updConfirmTitle'));
-  ok.classList.remove('btn-danger'); ok.classList.add('btn-primary');
-  ok.innerHTML = icon('download', 14) + escapeHtml(okLabel || t('updConfirmProceed'));
   const proceed = await confirmPermanent(
-    `<b>${escapeHtml(name)}</b><br>${escapeHtml(message || t('updConfirmUncertain'))} <span style="color:var(--text-3)">${escapeHtml(reason || '')}</span>`);
-  // Restore the default Bin-empty chrome from static defaults when no newer
-  // confirmPermanent is pending — avoids restoring a corrupted copy after double-open.
-  if (!permResolve) {
-    title.innerHTML = icon('alert', 16) + 'Empty the Bin?';
-    ok.innerHTML = icon('trash', 14) + 'Empty permanently';
-    ok.classList.remove('btn-primary'); ok.classList.add('btn-danger');
-  }
+    `<b>${escapeHtml(name)}</b><br>${escapeHtml(message || t('updConfirmUncertain'))} <span style="color:var(--text-3)">${escapeHtml(reason || '')}</span>`,
+    { title: t('updConfirmTitle'), okLabel: okLabel || t('updConfirmProceed'), okIcon: 'download', danger: false }
+  );
   if (proceed) onProceed();
 }
 async function runCaskUpgrade(token, row, quit = false) {
@@ -4209,9 +4232,20 @@ if ($('appsSearch')) $('appsSearch').addEventListener('input', renderAppsList);
 
 /* ───────────────────────────── Fast Clean (Cleaner) ───────────────────────────── */
 let permResolve = null;
-function confirmPermanent(text) {
+function confirmPermanent(text, opts) {
   // A second opener while one is pending cancels the first instead of leaking it.
   if (permResolve) resolvePerm(false);
+  const titleEl = $('permTitle'), okEl = $('permOk');
+  const title = (opts && opts.title) || 'Empty the Bin?';
+  const okLabel = (opts && opts.okLabel) || 'Empty permanently';
+  const okIcon = (opts && opts.okIcon) || 'trash';
+  const danger = !opts || opts.danger !== false;
+  if (titleEl) titleEl.innerHTML = icon('alert', 16) + escapeHtml(title);
+  if (okEl) {
+    okEl.classList.toggle('btn-danger', danger);
+    okEl.classList.toggle('btn-primary', !danger);
+    okEl.innerHTML = icon(okIcon, 14) + escapeHtml(okLabel);
+  }
   $('permText').innerHTML = text;
   $('permModal').classList.add('open');
   return new Promise(res => { permResolve = res; });
@@ -4654,6 +4688,237 @@ if ($('fcCleanBtn')) {
     fastCleanRun();
   });
 }
+
+/* ───────────────────────────── macOS Updates & System Data ───────────────────────────── */
+function sysJunkActionableSelected() {
+  const sj = state.sysJunk;
+  return sj.items.filter(it => sj.selected.has(it.id) && !it.blockedReason && it.itemCount > 0);
+}
+
+function updateSysJunkBtn() {
+  const cleanBtn = $('sysJunkCleanBtn');
+  const refreshBtn = $('sysJunkRefreshBtn');
+  if (!cleanBtn || !refreshBtn) return;
+  const sj = state.sysJunk;
+  if (!sj.macSupported) {
+    refreshBtn.disabled = true;
+    cleanBtn.disabled = true;
+    cleanBtn.classList.remove('btn-danger');
+    cleanBtn.classList.add('btn-primary');
+    cleanBtn.innerHTML = icon('trash', 14) + 'Clean selected';
+    return;
+  }
+  refreshBtn.disabled = sj.loading || sj.confirming || sj.cleaning;
+  if (sj.cleaning) {
+    cleanBtn.disabled = true;
+    cleanBtn.innerHTML = icon('loader', 14, REDUCED ? '' : 'spin') + 'Cleaning…';
+    return;
+  }
+  const picked = sysJunkActionableSelected();
+  if (sj.loading || sj.confirming || picked.length === 0) {
+    cleanBtn.disabled = true;
+    cleanBtn.classList.remove('btn-danger');
+    cleanBtn.classList.add('btn-primary');
+    cleanBtn.innerHTML = icon('trash', 14) + 'Clean selected';
+    return;
+  }
+  const hasPerm = picked.some(it => it.permanent);
+  cleanBtn.classList.toggle('btn-danger', hasPerm);
+  cleanBtn.classList.toggle('btn-primary', !hasPerm);
+  cleanBtn.disabled = false;
+  let knownBytes = 0;
+  let anyApprox = false;
+  for (const it of picked) {
+    if (typeof it.sizeBytes === 'number') knownBytes += it.sizeBytes;
+    if (it.sizeBytes == null || it.truncated) anyApprox = true;
+  }
+  const sizePart = knownBytes > 0 ? ` · ${anyApprox ? '≥ ' : ''}${formatBytes(knownBytes)}` : '';
+  cleanBtn.innerHTML = icon('trash', 14) + `Clean selected (${picked.length}${escapeHtml(sizePart)})`;
+}
+
+function renderSystemJunk() {
+  const body = $('sysJunkBody');
+  if (!body) return;
+  const sj = state.sysJunk;
+  if (!sj.macSupported) {
+    body.innerHTML = '<div class="muted">Available on macOS only.</div>';
+    updateSysJunkBtn();
+    return;
+  }
+  if (!sj.items.length || sj.items.every(it => it.itemCount === 0)) {
+    body.innerHTML = '<div class="muted">No macOS update files or extra system junk found.</div>';
+    updateSysJunkBtn();
+    return;
+  }
+  const busy = sj.loading || sj.confirming || sj.cleaning;
+  body.innerHTML = sj.items.map(it => {
+    const empty = it.itemCount === 0;
+    const blocked = !!it.blockedReason;
+    const disabled = empty || blocked || busy;
+    const checked = !empty && !blocked && sj.selected.has(it.id);
+    const badge = it.permanent
+      ? `<span class="fc-badge-perm">${it.requiresAdmin ? 'Admin · Permanent' : 'Permanent'}</span>`
+      : '<span class="sysjunk-badge-trash">Trash</span>';
+    let sizeHtml = '<span class="muted">None</span>';
+    if (!empty) {
+      if (it.sizeBytes == null) {
+        const unit = it.id === 'tm-snapshots' ? 'snapshot' : 'item';
+        sizeHtml = `<strong>${it.itemCount} ${unit}${it.itemCount === 1 ? '' : 's'}</strong><small>APFS managed</small>`;
+      } else {
+        const prefix = it.truncated ? '≥ ' : '';
+        sizeHtml = `<strong>${prefix}${escapeHtml(formatBytes(it.sizeBytes))}</strong><small>${it.itemCount} item${it.itemCount === 1 ? '' : 's'}</small>`;
+      }
+    }
+    const rowCls = `mnt-row sysjunk-row${it.permanent ? ' sysjunk-perm' : ''}${empty ? ' sysjunk-empty' : ''}`;
+    return `<label class="${rowCls}">
+      <input type="checkbox" class="sysjunk-cb" data-id="${escapeHtml(it.id)}" aria-label="${escapeHtml(it.title)}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}>
+      <div class="mnt-text">
+        <div class="sysjunk-title"><b>${escapeHtml(it.title)}</b>${badge}</div>
+        <span>${escapeHtml(it.description)}</span>
+        <span class="sysjunk-loc">${escapeHtml(it.location)}</span>
+        ${blocked ? `<span class="sysjunk-blocked">${escapeHtml(it.blockedReason)}</span>` : ''}
+      </div>
+      <div class="sysjunk-size">${sizeHtml}</div>
+    </label>`;
+  }).join('');
+  updateSysJunkBtn();
+}
+
+async function loadSystemJunk(force = false) {
+  const body = $('sysJunkBody');
+  if (!body) return;
+  const sj = state.sysJunk;
+  if (sj.cleaning || sj.confirming) return;
+  if (state.system && state.system.platform !== 'darwin') {
+    sj.macSupported = false;
+    sj.items = [];
+    sj.selected.clear();
+    sj.loadedAt = 0;
+    renderSystemJunk();
+    return;
+  }
+  if (!force && sj.loadedAt && Date.now() - sj.loadedAt < 5 * 60 * 1000) {
+    renderSystemJunk();
+    return;
+  }
+  const id = ++sj.loadId;
+  sj.loading = true;
+  if (!sj.items.length) {
+    body.innerHTML = `<div class="muted">${escapeHtml(t('loading'))}</div>`;
+    updateSysJunkBtn();
+  } else {
+    renderSystemJunk(); // disables checkboxes while rescanning
+  }
+  try {
+    const res = await api('/api/cleaner/system-junk');
+    if (id !== sj.loadId || sj.cleaning || sj.confirming) return;
+    sj.macSupported = true;
+    sj.items = Array.isArray(res && res.items) ? res.items : [];
+    sj.loadedAt = Date.now();
+    // Only pre-select recoverable Trash items; permanent/admin items are strictly opt-in.
+    sj.selected = new Set(
+      sj.items
+        .filter(it => !it.permanent && !it.blockedReason && it.itemCount > 0)
+        .map(it => it.id)
+    );
+    sj.loading = false;
+    renderSystemJunk();
+  } catch (err) {
+    if (id !== sj.loadId || sj.cleaning || sj.confirming) return;
+    sj.loading = false;
+    if (err && err.code === 'NOT_MACOS') {
+      sj.macSupported = false;
+      sj.items = [];
+      sj.selected.clear();
+      sj.loadedAt = 0;
+      renderSystemJunk();
+    } else {
+      sj.items = [];
+      sj.selected.clear();
+      sj.loadedAt = 0;
+      body.innerHTML = `<div class="muted">${escapeHtml((err && err.message) || 'Could not scan macOS system data.')}</div>`;
+      updateSysJunkBtn();
+    }
+  } finally {
+    if (id === sj.loadId && sj.loading) {
+      sj.loading = false;
+      updateSysJunkBtn();
+    }
+  }
+}
+
+async function cleanSystemJunkUi() {
+  const sj = state.sysJunk;
+  if (sj.cleaning || sj.confirming || sj.loading || !sj.macSupported) return;
+  const picked = sysJunkActionableSelected();
+  if (!picked.length) return;
+
+  const permItems = picked.filter(it => it.permanent);
+  if (permItems.length > 0) {
+    sj.confirming = true;
+    renderSystemJunk();
+    const names = permItems.map(it => `<b>${escapeHtml(it.title)}</b>`).join(' and ');
+    const proceed = await confirmPermanent(
+      `${names} will be removed <b>permanently</b> (not moved to Trash) and macOS will ask for your administrator password once.`,
+      { title: 'Permanently clean system data?', okLabel: 'Clean permanently', okIcon: 'trash', danger: true }
+    );
+    sj.confirming = false;
+    if (!proceed) { renderSystemJunk(); return; }
+  }
+
+  sj.cleaning = true;
+  renderSystemJunk();
+  try {
+    const res = await api('/api/cleaner/system-junk/clean', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ids: picked.map(it => it.id),
+        confirmPermanent: permItems.length > 0,
+      }),
+    });
+    const results = Array.isArray(res && res.results) ? res.results : [];
+    const freed = typeof (res && res.totalFreedBytes) === 'number' ? res.totalFreedBytes : 0;
+    const removed = results.reduce((s, r) => s + (r.removedCount || 0), 0);
+    // Surface partial failures too (even when some items succeeded) and deduplicate identical errors.
+    const errors = [...new Set(results.filter(r => !r.cancelled && r.error).map(r => r.error))];
+    const cancelled = !!(res && res.cancelled);
+
+    if (cancelled && freed === 0 && removed === 0 && errors.length === 0) {
+      toast('Administrator prompt cancelled.');
+    } else if (freed > 0 || removed > 0) {
+      const parts = [];
+      if (freed > 0) parts.push(`${formatBytes(freed)} freed`);
+      if (removed > 0) parts.push(`${removed} item${removed === 1 ? '' : 's'} removed`);
+      if (cancelled) parts.push('admin step cancelled');
+      toast(`System cleanup — ${parts.join(' · ')}`);
+      if (typeof loadActivity === 'function') loadActivity();
+      if (typeof loadSystem === 'function') loadSystem();
+    } else if (!errors.length) {
+      toast('Nothing needed cleaning.');
+    }
+    if (errors.length) {
+      toast(errors.join(' · '), 'error');
+    }
+  } catch (err) {
+    toast('System cleanup failed: ' + ((err && err.message) || 'Unknown error'), 'error');
+  } finally {
+    sj.cleaning = false;
+    loadSystemJunk(true);
+  }
+}
+
+$('sysJunkBody')?.addEventListener('change', (e) => {
+  const cb = e.target.closest('.sysjunk-cb');
+  if (!cb || state.sysJunk.cleaning || state.sysJunk.loading || state.sysJunk.confirming) return;
+  const id = cb.dataset.id;
+  if (!id) return;
+  if (cb.checked) state.sysJunk.selected.add(id);
+  else state.sysJunk.selected.delete(id);
+  updateSysJunkBtn();
+});
+$('sysJunkRefreshBtn')?.addEventListener('click', () => loadSystemJunk(true));
+$('sysJunkCleanBtn')?.addEventListener('click', () => cleanSystemJunkUi());
 
 /* ───────────────────────────── Maintenance (Speed) ───────────────────────────── */
 async function runMnt(btn) {

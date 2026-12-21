@@ -334,6 +334,43 @@ export interface MacCleanCategoryResult {
   scanId: string;
 }
 
+export type SystemJunkId =
+  | 'macos-installers'
+  | 'library-updates'
+  | 'tm-snapshots'
+  | 'user-logs'
+  | 'xcode-derived-data'
+  | 'simulator-caches';
+
+export interface SystemJunkItem {
+  id: SystemJunkId;
+  title: string;
+  description: string;
+  /** Path or command surface shown as detail. */
+  location: string;
+  /** Measured byte size, or null when APFS snapshots don't expose an exact byte count. */
+  sizeBytes: number | null;
+  /** True when the capped walk hit its budget so sizeBytes is a lower bound (≥). */
+  truncated?: boolean;
+  /** Number of entries or local snapshots found. */
+  itemCount: number;
+  /** True when cleaning requires an administrator password prompt. */
+  requiresAdmin: boolean;
+  /** True when removal is permanent (not moved to OS Trash) — always opt-in. */
+  permanent: boolean;
+  /** Non-null when a conflicting app/installer is currently running. */
+  blockedReason: string | null;
+}
+
+export interface SystemJunkCleanItemResult {
+  id: SystemJunkId;
+  ok: boolean;
+  freedBytes: number;
+  removedCount: number;
+  cancelled?: boolean;
+  error?: string;
+}
+
 /* ---------- Applications: Uninstaller + Updater ---------- */
 
 export type LaunchAgentScope = 'user' | 'system-agent' | 'system-daemon';

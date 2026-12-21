@@ -197,4 +197,56 @@ assert.strictEqual(ent['com.apple.security.cs.allow-unsigned-executable-memory']
 assert.strictEqual(ent['com.apple.security.automation.apple-events'], true);
 console.log('selfcheck: macOS updates & entitlements ok');
 
+// System junk parser, process-name matcher, staged-update filter, escaping & strict ID allowlist.
+const {
+  parseLocalSnapshots,
+  parseSystemJunkIds,
+  parseRunningProcessNames,
+  isStagedUpdateEntry,
+  appleScriptString,
+  parseAdminExitMarker,
+} = require('../dist/services/systemJunk');
+assert.deepStrictEqual(
+  parseLocalSnapshots(
+    'Snapshots for disk /:\ncom.apple.TimeMachine.2026-12-20-101500.local\n\n  com.apple.TimeMachine.2026-12-21-040012.local  \nnot-a-snapshot\ncom.apple.TimeMachine.bad.local\n'
+  ),
+  [
+    'com.apple.TimeMachine.2026-12-20-101500.local',
+    'com.apple.TimeMachine.2026-12-21-040012.local',
+  ]
+);
+assert.deepStrictEqual(parseLocalSnapshots('Snapshots for disk /:\n'), []);
+assert.deepStrictEqual(
+  parseSystemJunkIds(['user-logs', 'macos-installers', 'user-logs']),
+  ['user-logs', 'macos-installers'],
+  'deduplicates valid IDs in order'
+);
+assert.throws(() => parseSystemJunkIds([]), 'rejects empty ID list');
+assert.throws(() => parseSystemJunkIds('user-logs'), 'rejects non-array');
+assert.throws(() => parseSystemJunkIds(['user-logs', '../etc/passwd']), 'rejects unknown/path ID');
+assert.throws(() => parseSystemJunkIds([123]), 'rejects non-string ID');
+
+// ps -axo comm= basename parsing handles >16-char names like osinstallersetupd (17 chars).
+const running = parseRunningProcessNames(
+  '/System/Library/PrivateFrameworks/OSInstaller.framework/Resources/osinstallersetupd\n/Applications/Xcode.app/Contents/MacOS/Xcode\n'
+);
+assert.ok(running.has('osinstallersetupd'), '17-char osinstallersetupd preserved');
+assert.ok(running.has('Xcode'));
+assert.ok(!running.has('softwareupdate'));
+
+// /Library/Updates filter preserves Apple root catalog plists and dotfiles.
+assert.ok(!isStagedUpdateEntry('index.plist', false));
+assert.ok(!isStagedUpdateEntry('ProductMetadata.plist', false));
+assert.ok(!isStagedUpdateEntry('.DS_Store', false));
+assert.ok(isStagedUpdateEntry('052-12345', true));
+assert.ok(isStagedUpdateEntry('macOSUpdate.pkg', false));
+
+// AppleScript string escaping preserves CR/LF/quotes/backslashes.
+assert.strictEqual(appleScriptString('a\\b"c\rd\ne'), 'a\\\\b\\"c\\rd\\ne');
+assert.strictEqual(parseAdminExitMarker('noise\n__MACCLEANER_RM_RC=0\n__MACCLEANER_TM_RC=2\n', '__MACCLEANER_RM_RC'), 0);
+assert.strictEqual(parseAdminExitMarker('noise\n__MACCLEANER_RM_RC=0\n__MACCLEANER_TM_RC=2\n', '__MACCLEANER_TM_RC'), 2);
+assert.strictEqual(parseAdminExitMarker('no marker', '__MACCLEANER_RM_RC'), null);
+console.log('selfcheck: systemJunk ok');
+
+
 

@@ -73,6 +73,13 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          body: |
+            ### macOS install note (unsigned / ad-hoc build)
+            After dragging **MacCleaner.app** into `/Applications`, run this in Terminal to clear the macOS Gatekeeper warning:
+
+            ```bash
+            xattr -dr com.apple.quarantine /Applications/MacCleaner.app
+            ```
           # The .zip / .yml / .blockmap files are what the in-app
           # auto-updater (electron-updater) reads — keep them published.
           files: |
